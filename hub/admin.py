@@ -753,6 +753,28 @@ class Admin:
             raise IOError("Голосовий сервіс iot-voice не на зв'язку")
         return {}
 
+    LED_PINS = {"esp32s3": [p for p in range(1, 19) if p not in (3, 4, 5, 6)] + [21] + list(range(33, 45)) + [47, 48],
+                "esp32c3": [0, 1, 3, 7, 10, 20, 21]}
+
+    async def on_voice_sat_cfg(self, msg):
+        """Налаштування плати-«вуха» з панелі: пін і кількість адресних світлодіодів, яскравість, чутливість мікрофона."""
+        sat = self.voice_sats.get(str(msg.get("sat") or ""))
+        if not sat or not sat.get("online"):
+            raise IOError("Плата не на зв'язку")
+        c = msg.get("cfg") or {}
+        try:
+            cfg = {"led_pin": int(c.get("led_pin")), "led_count": int(c.get("led_count", 1)),
+                   "bright": int(c.get("bright", 120)), "gain": int(c.get("gain", 2))}
+        except (TypeError, ValueError):
+            raise ValueError("Неправильні числа")
+        board = sat.get("board") or "esp32s3"
+        if cfg["led_pin"] not in self.LED_PINS.get(board, []):
+            raise ValueError("GPIO%d на %s під світлодіод не підходить" % (cfg["led_pin"], board.upper()))
+        if not (1 <= cfg["led_count"] <= 64 and 1 <= cfg["bright"] <= 255 and 0 <= cfg["gain"] <= 4):
+            raise ValueError("Кількість 1–64, яскравість 1–255, чутливість 0–4")
+        self.hub.broadcast({"t": "voice_cfg", "sat": sat["id"], "cfg": cfg})
+        return {}
+
     async def on_voice_install(self, msg):
         """Встановити сервіс iot-voice на Pi з панелі: службою оновлення хаба (вона працює від root)."""
         with open("/etc/iot-hub/voice-install", "w") as f:
@@ -793,6 +815,11 @@ class Admin:
                 self.voice_sats = {}       # сервіс перезапустився — плати підключаться заново
             self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values()), "svc": self.voice_svc})
             return {}
+        if ev.get("kind") == "cfg":            # плата прийняла (чи ні) налаштування з панелі
+            self.voice_log.appendleft({"sat": ev.get("sat"), "text": "налаштування плати", "ok": bool(ev.get("ok")),
+                                       "info": ev.get("text"), "at": ev["at"]})
+            self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})
+            return {}
         if ev.get("kind") == "ota":            # хід оновлення прошивки плати-«вуха»
             sat = self.voice_sats.get(str(ev.get("id") or ""))
             if sat is not None:
@@ -804,7 +831,7 @@ class Admin:
             return {}
         if ev.get("kind") == "sat":
             sid = str(ev.get("id") or ev.get("name") or "?")
-            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "board", "online", "at")}
+            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "board", "online", "at", "led_pin", "led_count", "bright", "gain")}
         else:
             self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})   # req лише в розсилці
         self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})

@@ -293,9 +293,35 @@ async def main():
                         blob = b"\xE9" + os.urandom(300 * 1024)
                         open(fw_path, "wb").write(blob)
                         r, w = await asyncio.open_connection("127.0.0.1", 17830)
-                        h = json.dumps({"id": "s3ota", "name": "Спальня", "fw": "1.0.1", "board": "esp32c3"}).encode()
+                        h = json.dumps({"id": "s3ota", "name": "Спальня", "fw": "1.0.1", "board": "esp32c3", "led_pin": 7, "led_count": 1}).encode()
                         w.write(b"J" + struct.pack("<H", len(h)) + h)
                         await w.drain()
+                        for _ in range(20):         # плата має з'явитися в хабі
+                            a = await call("voice_get")
+                            if any(x.get("id") == "s3ota" and x.get("online") for x in a.get("sats", [])):
+                                break
+                            await asyncio.sleep(0.3)
+                        a = await call("voice_sat_cfg", sat="s3ota", cfg={"led_pin": 4, "led_count": 1})
+                        check("голос: пін мікрофона під світлодіод не дозволено", not a.get("ok") and "GPIO4" in a.get("error", ""))
+                        a = await call("voice_sat_cfg", sat="s3ota", cfg={"led_pin": 10, "led_count": 8, "bright": 90, "gain": 3})
+                        ln = {}
+                        try:
+                            for _ in range(5):      # спершу можуть прийти рядки для світлодіода
+                                ln = json.loads(await asyncio.wait_for(r.readline(), 10))
+                                if "cfg" in ln:
+                                    break
+                        except (asyncio.TimeoutError, ValueError):
+                            pass
+                        check("голос: плата отримала налаштування світлодіода (GPIO10 × 8)",
+                              a.get("ok") and ln.get("cfg") == 1 and ln.get("led_pin") == 10 and ln.get("led_count") == 8)
+                        b2 = json.dumps({"cfg_ok": 1, "restart": 0}).encode()
+                        w.write(b"J" + struct.pack("<H", len(b2)) + b2)
+                        await w.drain()
+                        await asyncio.sleep(1)
+                        a = await call("voice_get")
+                        sat = next((x for x in a.get("sats", []) if x.get("id") == "s3ota"), {})
+                        check("голос: хаб показує новий пін світлодіода", sat.get("led_pin") == 10 and sat.get("led_count") == 8
+                              and a["log"][0]["text"] == "налаштування плати" and a["log"][0]["ok"])
                         a = {}
                         for _ in range(20):         # плата має з'явитися в хабі (подію шле iot-voice)
                             a = await call("voice_ota", sat="s3ota")

@@ -32,6 +32,10 @@ WiFiClient pi;
 String devName, devId, wifiSsid, wifiPass, piHost;
 int micGain = 2;             // підсилення: зсув 16-2 біт (0..4)
 int ledBright = 120;         // 1..255
+int ledPin = LED_PIN;        // пін адресного світлодіода — змінюється в налаштуваннях (панель хаба або сторінка плати)
+int ledCount = LED_COUNT;    // скільки світлодіодів (кільце, шматок стрічки)
+#define MAX_LEDS 64
+
 bool portal = false;
 
 // ------------------------------------------------------------------ світлодіод
@@ -40,7 +44,17 @@ Led led = L_NOHUB;
 uint32_t ledSince = 0;
 const char *LED_NAMES[] = {"idle", "listen", "busy", "ok", "err", "nohub", "portal"};
 
-static rmt_data_t rmtBuf[24 * LED_COUNT];
+// які піни можна віддати під світлодіод (без мікрофона, USB, кнопки BOOT і пінів, від яких залежить старт плати)
+bool pinAllowed(int p) {
+  if (p == MIC_SCK || p == MIC_WS || p == MIC_SD || p == BTN_PIN) return false;
+#if CONFIG_IDF_TARGET_ESP32C3
+  return (p >= 0 && p <= 10 && p != 2 && p != 8 && p != 9) || p == 20 || p == 21;
+#else
+  return (p >= 1 && p <= 18 && p != 3) || p == 21 || (p >= 33 && p <= 44) || p == 47 || p == 48;
+#endif
+}
+
+static rmt_data_t rmtBuf[24 * MAX_LEDS];
 bool rmtOk = false, rmtOk2 = false;
 
 void wsWrite(int pin, uint8_t r, uint8_t g, uint8_t b, int count) {
@@ -64,9 +78,9 @@ void ledColor(uint8_t r, uint8_t g, uint8_t b) {
   uint32_t v = (r << 16) | (g << 8) | b;
   if (v == last) return;
   last = v;
-  if (rmtOk) wsWrite(LED_PIN, r, g, b, LED_COUNT);
+  if (rmtOk) wsWrite(ledPin, r, g, b, ledCount);
 #if LED_PLAIN >= 0
-  digitalWrite(LED_PLAIN, v ? LOW : HIGH);      // звичайний вбудований світлодіод: горить, коли щось показуємо
+  if (ledPin != LED_PLAIN) digitalWrite(LED_PLAIN, v ? LOW : HIGH);   // звичайний вбудований світлодіод: горить, коли щось показуємо
 #endif
 #if LED_ONBOARD >= 0
   if (rmtOk2) wsWrite(LED_ONBOARD, r, g, b, 1);
@@ -115,6 +129,9 @@ void loadPrefs() {
   piHost = prefs.getString("pi", "");
   micGain = prefs.getInt("gain", 2);
   ledBright = prefs.getInt("bright", 120);
+  ledPin = prefs.getInt("ledpin", LED_PIN);
+  if (!pinAllowed(ledPin)) ledPin = LED_PIN;
+  ledCount = constrain(prefs.getInt("ledn", LED_COUNT), 1, MAX_LEDS);
   prefs.end();
 }
 
@@ -144,6 +161,8 @@ void handleRoot() {
   h += "IP Raspberry Pi <small>(порожньо — знайде сама)</small><input name=pi value=\"" + htmlEsc(piHost) + "\">";
   h += "Чутливість мікрофона 0..4<input name=gain type=number min=0 max=4 value=" + String(micGain) + ">";
   h += "Яскравість світлодіода 1..255<input name=bright type=number min=1 max=255 value=" + String(ledBright) + ">";
+  h += "Пін адресного світлодіода (GPIO)<input name=ledpin type=number min=0 max=48 value=" + String(ledPin) + ">";
+  h += "Кількість світлодіодів 1..64<input name=ledn type=number min=1 max=64 value=" + String(ledCount) + ">";
   h += "<button>Зберегти й перезапустити</button></form>";
   web.send(200, "text/html; charset=utf-8", h);
 }
@@ -156,6 +175,8 @@ void handleSave() {
   if (web.hasArg("pi")) prefs.putString("pi", web.arg("pi"));
   if (web.hasArg("gain")) prefs.putInt("gain", constrain(web.arg("gain").toInt(), 0, 4));
   if (web.hasArg("bright")) prefs.putInt("bright", constrain(web.arg("bright").toInt(), 1, 255));
+  if (web.hasArg("ledpin") && pinAllowed(web.arg("ledpin").toInt())) prefs.putInt("ledpin", web.arg("ledpin").toInt());
+  if (web.hasArg("ledn")) prefs.putInt("ledn", constrain(web.arg("ledn").toInt(), 1, MAX_LEDS));
   prefs.end();
   web.send(200, "text/html; charset=utf-8", "<meta charset=utf-8><body style='font:18px system-ui;background:#111;color:#eee'>Збережено, перезапуск…");
   delay(500);
@@ -209,7 +230,8 @@ void connectPi() {
   if (!pi.connect(ip, port, 3000)) { Serial.printf("Pi %s:%u не відповідає\n", ip.toString().c_str(), port); setLed(L_NOHUB); return; }
   pi.setNoDelay(true);
   Serial.printf("Підключено до Pi %s:%u\n", ip.toString().c_str(), port);
-  sendJson("{\"id\":\"" + devId + "\",\"name\":\"" + devName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_NAME "\",\"rssi\":" + String(WiFi.RSSI()) + "}");
+  sendJson("{\"id\":\"" + devId + "\",\"name\":\"" + devName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_NAME "\",\"led_pin\":" + String(ledPin) + ",\"led_count\":" + String(ledCount) +
+           ",\"bright\":" + String(ledBright) + ",\"gain\":" + String(micGain) + ",\"rssi\":" + String(WiFi.RSSI()) + "}");
   rxLine = "";
 }
 
@@ -253,11 +275,43 @@ void otaReceive(const String &line) {
   setLed(L_ERR);
 }
 
+int jsonInt(const String &line, const char *key, int def) {
+  String k = String("\"") + key + "\":";
+  int p = line.indexOf(k);
+  return p < 0 ? def : line.substring(p + k.length()).toInt();
+}
+
+// Налаштування з панелі хаба: {"cfg":1,"led_pin":7,"led_count":1,"bright":120,"gain":2}
+void applyCfg(const String &line) {
+  int pin = jsonInt(line, "led_pin", ledPin), n = jsonInt(line, "led_count", ledCount);
+  int br = jsonInt(line, "bright", ledBright), gain = jsonInt(line, "gain", micGain);
+  if (!pinAllowed(pin)) { sendJson("{\"cfg_err\":\"пін GPIO" + String(pin) + " не можна використати\"}"); return; }
+  n = constrain(n, 1, MAX_LEDS);
+  bool restart = pin != ledPin || n != ledCount;
+  prefs.begin("voice", false);
+  prefs.putInt("ledpin", pin);
+  prefs.putInt("ledn", n);
+  prefs.putInt("bright", constrain(br, 1, 255));
+  prefs.putInt("gain", constrain(gain, 0, 4));
+  prefs.end();
+  ledBright = constrain(br, 1, 255);
+  micGain = constrain(gain, 0, 4);
+  sendJson(String("{\"cfg_ok\":1,\"restart\":") + (restart ? "1" : "0") + "}");
+  if (restart) {                      // інший пін чи кількість — перезапуск, щоб заново налаштувати вивід
+    Serial.printf("Світлодіод: GPIO%d, %d шт. — перезапуск\n", pin, n);
+    pi.flush();
+    delay(300);
+    ESP.restart();
+  }
+  setLed(L_OK);                       // зелений — яскравість уже нова
+}
+
 void readPi() {
   while (pi.available()) {
     char c = pi.read();
     if (c != '\n') { if (rxLine.length() < 300) rxLine += c; continue; }
     if (rxLine.indexOf("\"ota\":") >= 0) { String l = rxLine; rxLine = ""; otaReceive(l); return; }
+    if (rxLine.indexOf("\"cfg\":") >= 0) { String l = rxLine; rxLine = ""; applyCfg(l); continue; }
     int p = rxLine.indexOf("\"led\":\"");
     if (p >= 0) {
       String m = rxLine.substring(p + 7, rxLine.indexOf('"', p + 7));
@@ -320,18 +374,18 @@ void setup() {
   pinMode(BTN_PIN, INPUT_PULLUP);
   uint64_t mac = ESP.getEfuseMac();             // MAC з eFuse (Wi-Fi ще не запущено)
   char id[20];
-  snprintf(id, sizeof(id), "s3-%02x%02x%02x", (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
+  snprintf(id, sizeof(id), "%s-%02x%02x%02x", BOARD_NAME + 5, (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
   devId = id;
   loadPrefs();
   Serial.printf("\nГолосове вухо %s (%s), прошивка %s\n", devId.c_str(), BOARD_NAME, FW_VERSION);
 #if LED_PLAIN >= 0
-  pinMode(LED_PLAIN, OUTPUT);
-  digitalWrite(LED_PLAIN, HIGH);
+  if (ledPin != LED_PLAIN) { pinMode(LED_PLAIN, OUTPUT); digitalWrite(LED_PLAIN, HIGH); }
 #endif
 
-  rmtOk = rmtInit(LED_PIN, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
+  rmtOk = rmtInit(ledPin, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
+  Serial.printf("Світлодіод: GPIO%d, %d шт.%s\n", ledPin, ledCount, rmtOk ? "" : " — помилка RMT");
 #if LED_ONBOARD >= 0
-  rmtOk2 = rmtInit(LED_ONBOARD, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
+  if (ledPin != LED_ONBOARD) rmtOk2 = rmtInit(LED_ONBOARD, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
 #endif
   ledColor(0, 0, 0);
 

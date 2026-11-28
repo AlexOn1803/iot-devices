@@ -64,6 +64,7 @@ class HubLink:
         self.on_test = None     # callback(text) — перевірка фрази з панелі
         self.on_ota = None      # callback(msg) — оновити прошивку плати
         self.on_audio = None    # callback(msg) — запис з мікрофона панелі
+        self.on_cfg = None      # callback(msg) — налаштування плати з панелі
         self.stt = "vosk"
         self.started = True
 
@@ -114,6 +115,8 @@ class HubLink:
             asyncio.get_event_loop().create_task(self.on_test(m.get("text", "")))
         elif t == "voice_audio" and self.on_audio:
             asyncio.get_event_loop().create_task(self.on_audio(m))
+        elif t == "voice_cfg" and self.on_cfg:
+            asyncio.get_event_loop().create_task(self.on_cfg(m))
         elif t == "voice_ota" and self.on_ota:
             asyncio.get_event_loop().create_task(self.on_ota(m))
         elif t == "ack":
@@ -240,6 +243,7 @@ class Session:
         self.quiet = 0
         self.led_now = None
         self.ota = False
+        self.pending_cfg = None
 
     @property
     def name(self):
@@ -396,6 +400,11 @@ class Session:
         hub = self.svc.hub
         await hub.event({"kind": "ota", "id": self.info.get("id"), "sat": self.name, "text": text, "pct": pct, "done": done})
 
+    async def send_cfg(self, cfg):
+        self.pending_cfg = dict(cfg)
+        self.writer.write((json.dumps(dict({"cfg": 1}, **cfg)) + "\n").encode())
+        await self.writer.drain()
+
     async def ptt(self):
         """Кнопка на платі: слухати команду без слова «Джарвіс»."""
         if self.state in (self.IDLE, self.HEARD):
@@ -421,11 +430,25 @@ class Session:
                         log.info("підключилась плата %s (%s, прошивка %s)", self.name, peer[0], j.get("fw"))
                         await self.svc.hub.event({"kind": "sat", "id": j.get("id"), "name": self.name, "ip": peer[0],
                                                   "board": j.get("board") or "esp32s3",
+                                                  "led_pin": j.get("led_pin"), "led_count": j.get("led_count"),
+                                                  "bright": j.get("bright"), "gain": j.get("gain"),
                                                   "fw": j.get("fw"), "online": True})
                         self.led_now = None
                         await self.led("idle" if self.svc.hub.connected else "nohub")
                     if j.get("ptt"):
                         await self.ptt()
+                    if j.get("cfg_ok"):
+                        await self.svc.hub.event({"kind": "cfg", "id": self.info.get("id"), "sat": self.name, "ok": True,
+                                                  "text": "плата перезапускається з новими налаштуваннями" if j.get("restart")
+                                                  else "налаштування збережено"})
+                        if not j.get("restart") and self.pending_cfg:
+                            self.info.update(self.pending_cfg)
+                            await self.svc.hub.event(dict({"kind": "sat", "online": True, "name": self.name,
+                                                           "ip": self.info.get("ip"), "board": self.info.get("board")},
+                                                          **{k: self.info.get(k) for k in ("id", "fw", "led_pin", "led_count", "bright", "gain")}))
+                    if "cfg_err" in j:
+                        await self.svc.hub.event({"kind": "cfg", "id": self.info.get("id"), "sat": self.name, "ok": False,
+                                                  "text": "плата не прийняла: %s" % j["cfg_err"]})
                     if "ota_pct" in j:
                         await self.ota_event("Оновлення прошивки… %d%%" % j["ota_pct"], j["ota_pct"])
                     if j.get("ota_ok"):
@@ -450,6 +473,7 @@ class Service:
         self.hub.on_test = self.test_phrase
         self.hub.on_ota = self.update_board
         self.hub.on_audio = self.panel_audio
+        self.hub.on_cfg = self.board_cfg
         self.engines = Engines(cfg)
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
         from concurrent.futures import ThreadPoolExecutor
@@ -514,6 +538,15 @@ class Service:
             ok, info = False, res["error"]
         log.info("[мікрофон панелі] «%s» → %s %s", heard, "OK" if ok else "ПОМИЛКА", info)
         await hub.event({"kind": "cmd", "sat": "панель · мікрофон", "text": heard or "(тиша)", "ok": ok, "info": info, "req": req})
+
+    async def board_cfg(self, m):
+        s = next((x for x in self.sessions if x.info.get("id") == m.get("sat")), None)
+        if s is None or s.ota:
+            return
+        try:
+            await s.send_cfg(m.get("cfg") or {})
+        except Exception as e:
+            await self.hub.event({"kind": "cfg", "id": s.info.get("id"), "sat": s.name, "ok": False, "text": str(e)})
 
     async def update_board(self, m):
         s = next((x for x in self.sessions if x.info.get("id") == m.get("sat")), None)

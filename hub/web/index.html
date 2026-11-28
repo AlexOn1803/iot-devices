@@ -851,7 +851,31 @@ function micResult(ev) {
 }
 
 // ---------------- голосове керування (плата ESP32-S3 / ESP32-C3 з мікрофоном + сервіс iot-voice на Pi)
-let voice = null, voiceSkew = 0, voiceDraft = null, voiceEdit = new Set(), voiceWakeEdit = false;
+let voice = null, voiceSkew = 0, voiceDraft = null, voiceEdit = new Set(), voiceWakeEdit = false, voiceSatEdit = null;
+// піни під адресний світлодіод (як у прошивці: без мікрофона 4/5/6, USB, BOOT і пінів, від яких залежить старт плати)
+const VOICE_LED_PINS = { esp32s3: [1, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 47, 48], esp32c3: [0, 1, 3, 7, 10, 20, 21] };
+const GEAR_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>`;
+function satCfgHtml(s) {
+  const pins = VOICE_LED_PINS[s.board || "esp32s3"] || [];
+  const cur = s.led_pin != null ? s.led_pin : 7;
+  return `<div class="sub" style="margin-top:8px;gap:8px">
+    <div class="row">
+      <label class="f" style="max-width:170px">Пін світлодіода<select id="scPin">${pins.map((p) => `<option value="${p}" ${p === cur ? "selected" : ""}>GPIO${p}${p === 48 ? " (вбудований RGB)" : p === 7 ? " (типово)" : ""}</option>`).join("")}</select></label>
+      <label class="f" style="max-width:150px">Скільки світлодіодів<input id="scCount" type="number" min="1" max="64" value="${s.led_count ?? 1}"></label>
+    </div>
+    <div class="row">
+      <label class="f">Яскравість<input id="scBright" type="range" min="1" max="255" value="${s.bright ?? 120}"></label>
+      <label class="f" style="max-width:170px">Чутливість мікрофона<select id="scGain">${[0, 1, 2, 3, 4].map((g) => `<option value="${g}" ${(s.gain ?? 2) === g ? "selected" : ""}>${g}${g === 2 ? " (типово)" : g > 2 ? " — тихий голос" : " — гучно поруч"}</option>`).join("")}</select></label>
+    </div>
+    <div class="muted" style="font-size:13px">Мікрофон займає GPIO4/5/6 — їх тут немає. Після зміни піна чи кількості плата перезапуститься (~5 с).</div>
+    <div class="row"><button class="primary" onclick="satCfgSave('${esc(s.id)}',this)">Зберегти</button><button class="ghost" onclick="voiceSatEdit=null;$('vStat').innerHTML=voiceStatHtml()">Скасувати</button></div>
+  </div>`;
+}
+async function satCfgSave(id, btn) {
+  const cfg = { led_pin: Number($("scPin").value), led_count: Number($("scCount").value), bright: Number($("scBright").value), gain: Number($("scGain").value) };
+  if (!(cfg.led_count >= 1 && cfg.led_count <= 64)) return toast("Кількість світлодіодів — від 1 до 64");
+  if (await act(btn, () => call("voice_sat_cfg", { sat: id, cfg }), "Надіслав на плату")) { voiceSatEdit = null; $("vStat").innerHTML = voiceStatHtml(); }
+}
 const PENCIL_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 // поле «Кажу»: лише оновити підказку, без перемальовування (інакше клавіатура телефона пише в старе поле)
 function voiceSay(id, val) {
@@ -881,7 +905,8 @@ function onVoiceEvent(m) {
   if (m.svc) voice.svc = m.svc;
   if (ev.kind === "cmd") { voice.log = [ev].concat(voice.log || []).slice(0, 30); if (ev.sat === "панель") toast((ev.ok ? "✓ " : "✗ ") + ev.info); }
   // лише стан і журнал — щоб не стерти те, що людина саме вводить
-  if (view.tab === "voice" && $("vLog") && $("vStat")) { $("vLog").innerHTML = voiceLogHtml(); $("vStat").innerHTML = voiceStatHtml(); }
+  if (ev.kind === "cfg") toast((ev.ok ? "✓ " : "✗ ") + (ev.sat || "плата") + ": " + (ev.text || ""));
+  if (view.tab === "voice" && $("vLog") && $("vStat")) { $("vLog").innerHTML = voiceLogHtml(); if (!voiceSatEdit) $("vStat").innerHTML = voiceStatHtml(); }
   else if (view.tab === "voice") softRender();
 }
 const vtime = (ms) => { const d = new Date(ms - voiceSkew); return d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + (Date.now() - d > 86400000 ? " " + d.toLocaleDateString("uk-UA") : ""); };
@@ -927,9 +952,12 @@ function satHtml(s) {
   const newer = voice.latest && s.fw && s.fw !== voice.latest;
   const btn = s.online && !(o && o.done == null) && voice.latest
     ? `<button class="small ${newer ? "primary" : ""}" onclick="voiceOta('${esc(s.id)}',this)">${newer ? "Оновити до " + esc(voice.latest) : "Перепрошити"}</button>` : "";
-  return `<div class="item"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
+  const gear = s.online ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
+  return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
     <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
-    ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}</div>${btn}</div>`;
+    ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}
+    ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}</div>${btn}${gear}
+    ${voiceSatEdit === s.id && s.online ? `<div style="flex-basis:100%">${satCfgHtml(s)}</div>` : ""}</div>`;
 }
 async function voiceOta(id, btn) {
   if (!confirm("Оновити прошивку голосової плати по Wi-Fi? Вона перезапуститься (~1 хв).")) return;
