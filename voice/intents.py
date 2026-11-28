@@ -111,7 +111,7 @@ def fixed_alias(ws, aliases):
     return best[1:] if best else None
 
 
-def candidates(devices, states, aliases):
+def candidates(devices, states, aliases, auto=True):
     """Список (слова назви, ціль) — ціль: {"key", "comp", "name"}."""
     out = []
     for a in aliases or []:
@@ -120,7 +120,7 @@ def candidates(devices, states, aliases):
         ws = [w for w in name_words(a.get("say", "")) if action_of(w) == "?"]
         if ws and a.get("key"):
             out.append((ws, {"key": a["key"], "comp": int(a.get("comp", -1)), "name": a.get("say")}))
-    for d in devices or []:
+    for d in (devices or []) if auto else []:     # auto=False — лише свої назви з панелі
         if d.get("kind") not in ("esp", "tuya"):
             continue
         dn = name_words(d.get("name", ""))
@@ -150,7 +150,7 @@ def _take(phrase, toks):
     return used
 
 
-def parse(text, devices=(), states=None, aliases=(), wake=WAKE, need_wake=False):
+def parse(text, devices=(), states=None, aliases=(), wake=WAKE, need_wake=False, auto=True):
     """→ {"ok": True, "on": True/False/None, "targets": [ціль...]} або {"ok": False, "error": "…"}."""
     has_wake, ws = split_wake(text, wake)
     if need_wake and not has_wake:
@@ -167,7 +167,7 @@ def parse(text, devices=(), states=None, aliases=(), wake=WAKE, need_wake=False)
             break
     if act == "?":
         return {"ok": False, "error": "не почув дії (увімкни / вимкни / перемкни)"}
-    cands = candidates(devices, states, aliases)
+    cands = candidates(devices, states, aliases, auto)
     toks, targets = list(rest), []
     while toks:
         best, ties = None, []

@@ -710,7 +710,9 @@ class Admin:
             v = {}
         return {"enabled": v.get("enabled", True) is not False,
                 "aliases": [a for a in v.get("aliases", []) if isinstance(a, dict)],
-                "wake": v.get("wake") or ["джарвіс"]}
+                "wake": v.get("wake") or ["джарвіс"],
+                # auto: назви пристроїв розпізнаються самі; після збереження списку в панелі — лише свої назви
+                "auto": v.get("auto", True) is not False}
 
     def voice_msg(self):
         return {"voice": self.voice_cfg(), "log": list(self.voice_log), "sats": list(self.voice_sats.values()),
@@ -755,7 +757,8 @@ class Admin:
                 act = a.get("act") if a.get("act") in ("on", "off", "toggle") else "auto"
                 aliases.append({"say": say, "key": key, "comp": comp, "act": act})
         wake = [str(w).strip().lower() for w in (v.get("wake") or ["джарвіс"]) if str(w).strip()][:5] or ["джарвіс"]
-        self.data["voice"] = {"enabled": v.get("enabled", True) is not False, "aliases": aliases, "wake": wake}
+        self.data["voice"] = {"enabled": v.get("enabled", True) is not False, "aliases": aliases, "wake": wake,
+                              "auto": v.get("auto") is True}
         self.hub.cfg.save()
         self.hub.broadcast({"t": "voice", "voice": self.voice_cfg()})
         return self.voice_msg()

@@ -345,7 +345,7 @@ class Session:
         await self.led("busy")
         hub = self.svc.hub
         v = hub.voice or {}
-        res = intents.parse(text, hub.devices, hub.states, v.get("aliases") or [])
+        res = intents.parse(text, hub.devices, hub.states, v.get("aliases") or [], auto=v.get("auto", True) is not False)
         heard = text
         if not res["ok"] and self.svc.engines.whisper_name:
             pcm = self.slice(*span)
@@ -355,7 +355,7 @@ class Session:
                 wt = ""
                 log.warning("whisper: %s", e)
             if wt:
-                r2 = intents.parse(wt, hub.devices, hub.states, v.get("aliases") or [])
+                r2 = intents.parse(wt, hub.devices, hub.states, v.get("aliases") or [], auto=v.get("auto", True) is not False)
                 heard = "%s  (Whisper: %s)" % (text, wt)
                 if r2["ok"]:
                     res = r2
@@ -454,7 +454,8 @@ class Service:
     async def test_phrase(self, text):
         """Фраза з панелі («Перевірити»): виконати, як ніби її сказали після «Джарвіс»."""
         _, rest = intents.split_wake(text, tuple(self.hub.voice.get("wake") or intents.WAKE))
-        res = intents.parse(" ".join(rest), self.hub.devices, self.hub.states, self.hub.voice.get("aliases") or [])
+        res = intents.parse(" ".join(rest), self.hub.devices, self.hub.states, self.hub.voice.get("aliases") or [],
+                            auto=self.hub.voice.get("auto", True) is not False)
         if res["ok"]:
             ok, info = await self.hub.execute(res)
         else:

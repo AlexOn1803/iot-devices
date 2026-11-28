@@ -802,34 +802,32 @@ const vtime = (ms) => { const d = new Date(ms - voiceSkew); return d.toLocaleTim
 const VOICE_FILLER = new Set(["будь", "ласка", "гей", "і", "й", "та", "а", "в", "у", "на", "мені", "зараз", "це"]);
 const speakWords = (t) => String(t || "").toLowerCase().replace(/[’'ʼ`]/g, "").split(/[^\p{L}\p{N}_]+/u)
   .filter((w) => /^[а-щьюяєіїґ]+$/.test(w) && !VOICE_FILLER.has(w));
-const ACT_TEXT = { auto: "як скажеш", on: "увімкнути", off: "вимкнути", toggle: "перемкнути" };
-function voiceNameRows() {
-  const rows = [];
-  const add = (name, key, what, act) => rows.push({ name, key, what, act, say: speakWords(name).join(" ") });
-  for (const a of ((voice && voice.voice) || {}).aliases || []) {
-    const d = dev(a.key) || {}, c = a.comp >= 0 ? comps(a.key).find((x) => x.i === a.comp) : null;
-    add(a.say, a.key, (d.kind === "esp" ? `плата «${d.name || "?"}»${c ? `, вихід «${c.name}»` : ""}` : `розетка «${d.name || "?"}»`) + " · своя назва", a.act || "auto");
-  }
+// рядки «Своїх назв» для пристроїв, яких ще немає в списку (фраза — українські слова з назви)
+function voiceAutoRows(list) {
+  const has = (k, c) => list.some((a) => a.key === k && Number(a.comp) === c);
+  const out = [];
   for (const d of devices) {
-    if (d.kind === "tuya") add(d.name, d.key, "розетка");
+    if (d.kind === "tuya" && !has(d.key, -1)) out.push({ say: speakWords(d.name).join(" "), key: d.key, comp: -1, act: "auto", name: d.name });
     if (d.kind !== "esp") continue;
-    const outs = comps(d.key).filter((c) => OUT_TYPES.includes(c.t));
-    add(d.name, d.key, "плата" + (outs.length ? `, перший вихід «${outs[0].name}»` : ""));
-    for (const c of outs) add(c.name, d.key, `вихід плати «${d.name}»`);
+    for (const c of comps(d.key).filter((x) => OUT_TYPES.includes(x.t)))
+      if (!has(d.key, c.i)) out.push({ say: speakWords(c.name).join(" "), key: d.key, comp: c.i, act: "auto", name: c.name });
   }
-  for (const r of rows) r.dup = r.say && r.act !== "on" && r.act !== "off" && r.act !== "toggle" &&
-    rows.some((x) => x !== r && x.say === r.say && x.key !== r.key && !["on", "off", "toggle"].includes(x.act));
-  return rows;
+  return out;
 }
-function voiceNamesHtml() {
-  const rows = voiceNameRows();
-  if (!rows.length) return `<div class="empty">Пристроїв ще немає</div>`;
-  return `<div class="list">${rows.map((r) => `<div class="item"><div class="t">
-    <div>${r.say ? `«${esc(r.say)}»` : `<span style="color:var(--warn)">${esc(r.name)}</span>`}${r.say && r.name.toLowerCase() !== r.say ? ` <span class="muted">(${esc(r.name)})</span>` : ""}</div>
-    <div class="s">${esc(r.what)} · ${r.act && r.act !== "auto" ? "<b>" + ACT_TEXT[r.act] + "</b>" : "дія — як скажеш"}</div>
-    ${!r.say ? `<div class="s" style="color:var(--warn)">голосом не впізнається (латиниця чи цифри) — додай свою назву нижче</div>` : ""}
-    ${r.dup ? `<div class="s" style="color:var(--warn)">така сама назва є в іншого пристрою — Джарвіс перепитає; скажи з назвою плати або додай свою назву</div>` : ""}
-  </div></div>`).join("")}</div>`;
+function voiceAddDevices() {
+  const rows = voiceAutoRows(voiceDraft.aliases);
+  voiceDraft.aliases.push(...rows);
+  toast(rows.length ? `Додано рядків: ${rows.length} — перевір і натисни «Зберегти»` : "Усі пристрої вже є в списку");
+  render();
+}
+function aliasWarn(a, i, list) {
+  const sw = speakWords(a.say).join(" ");
+  if (!a.say.trim()) return a.name ? `«${esc(a.name)}» латиницею чи цифрами — розпізнавач таке не чує. Напиши, як кажеш (напр. «комп'ютер»), або видали рядок` : "Напиши фразу";
+  if (!sw) return "Латиниця й цифри не розпізнаються — напиши українськими словами";
+  if (!a.key) return "Вибери пристрій";
+  if ((a.act || "auto") === "auto" && list.some((x, j) => j !== i && (x.act || "auto") === "auto" && speakWords(x.say).join(" ") === sw && (x.key !== a.key || Number(x.comp) !== Number(a.comp))))
+    return "Така сама фраза є в іншому рядку — Джарвіс не знатиме, що вмикати";
+  return "";
 }
 function voiceStatHtml() {
   const svcOn = voice.svc && voice.svc.at && Date.now() + voiceSkew - voice.svc.at < 150000;
@@ -861,7 +859,11 @@ function voiceView() {
   if (!voice) { setTimeout(loadVoice, 0); return `<div class="page"><div class="muted">Завантаження…</div></div>`; }
   if (voice.error) return `<div class="page"><div class="card"><div class="status bad">${esc(voice.error)}</div><div><button onclick="voice=null;render()">Ще раз</button></div></div></div>`;
   const v = voice.voice || {};
-  const d = voiceDraft || (voiceDraft = JSON.parse(JSON.stringify({ aliases: v.aliases || [], wake: (v.wake || ["джарвіс"]).join(", "), enabled: v.enabled !== false })));
+  let d = voiceDraft;
+  if (!d) {
+    d = voiceDraft = JSON.parse(JSON.stringify({ aliases: v.aliases || [], wake: (v.wake || ["джарвіс"]).join(", "), enabled: v.enabled !== false }));
+    if (v.auto !== false) d.aliases.push(...voiceAutoRows(d.aliases));   // перший раз — усі пристрої одразу в списку
+  }
   const outSel = (a, i) => (dev(a.key) || {}).kind === "esp" ? `<label class="f" style="max-width:200px">Вихід<select onchange="voiceDraft.aliases[${i}].comp=Number(this.value)"><option value="-1">перший вихід</option>${comps(a.key).filter((c) => OUT_TYPES.includes(c.t)).map((c) => `<option value="${c.i}" ${a.comp === c.i ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : "";
   const branch = (admin && admin.hub && admin.hub.channel) === "main" ? "main" : "dev";
   return `<div class="page stack">
@@ -870,18 +872,19 @@ function voiceView() {
 
     <div class="card"><h3>Як говорити</h3>
       <div class="muted">«<b>Джарвіс</b>, увімкни світло» — одним реченням, або «Джарвіс» → світлодіод синій → «вимкни бойлер».
-        Дії: <b>увімкни / включи</b>, <b>вимкни / виключи</b>, <b>перемкни</b>. Кілька пристроїв: «вимкни бойлер і обігрівач».<br>
+        Дії: <b>увімкни / включи</b>, <b>вимкни / виключи</b>, <b>перемкни</b>. Кілька пристроїв: «вимкни бойлер і обігрівач». Які слова що вмикають — у списку «Команди» нижче.<br>
         Світлодіод: синій — слухаю, блимає синім — виконую, зелений — готово, червоний ×3 — не зрозумів або не вийшло, рідко блимає жовтим — немає зв'язку з Pi.</div>
 </div>
 
-    <div class="card"><h3>Що можна сказати</h3><div class="muted">Скажи «Джарвіс, увімкни / вимкни / перемкни» + назву зі списку. Так розпізнавач чує назви твоїх пристроїв:</div>
-      ${voiceNamesHtml()}</div>
-
-    <div class="card"><h3>Свої назви</h3><div class="muted">Як ти називаєш пристрій уголос і що з ним робити. «Як скажу» — дію береш зі сказаного («увімкни світло» / «вимкни світло»); або задай дію одразу: «включи бойлер» → увімкнути, «я пішов» → вимкнути.</div>
-      <div class="stack">${d.aliases.map((a, i) => `<div class="row"><label class="f">Кажу<input value="${esc(a.say)}" oninput="voiceDraft.aliases[${i}].say=this.value" placeholder="світло"></label>
+    <div class="card"><h3>Команди</h3>
+      <div class="muted">Джарвіс розуміє лише фрази з цього списку. «Як скажу» — дію береш зі сказаного («увімкни світло» / «вимкни світло»); або задай дію одразу: «включи бойлер» → увімкнути, «я пішов» → вимкнути.</div>
+      ${v.auto !== false ? `<div class="status acc">Сюди вже підтягнуто всі твої пристрої. Виправ або видали непотрібне й натисни «Зберегти» — далі працюватиме саме цей список.</div>` : ""}
+      <div class="stack">${d.aliases.map((a, i) => { const w = aliasWarn(a, i, d.aliases); return `<div class="sub" style="gap:6px${w ? ";border-color:var(--warn)" : ""}"><div class="row"><label class="f">Кажу<input value="${esc(a.say)}" oninput="voiceDraft.aliases[${i}].say=this.value" onchange="render()" placeholder="світло"></label>
         <label class="f">Пристрій<select onchange="voiceDraft.aliases[${i}].key=this.value;voiceDraft.aliases[${i}].comp=-1;render()">${devOptions(a.key, (x) => x.kind === "esp" || x.kind === "tuya")}</select></label>
-        ${outSel(a, i)}<label class="f" style="max-width:170px">Дія<select onchange="voiceDraft.aliases[${i}].act=this.value">${[["auto", "як скажу"], ["on", "увімкнути"], ["off", "вимкнути"], ["toggle", "перемкнути"]].map(([v, l]) => `<option value="${v}" ${(a.act || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label><button class="small danger" onclick="voiceDraft.aliases.splice(${i},1);render()">✕</button></div>`).join("") || `<div class="empty">Немає</div>`}</div>
-      <div class="row"><button onclick="voiceDraft.aliases.push({say:'',key:'',comp:-1,act:'auto'});render()">+ Додати назву</button>
+        ${outSel(a, i)}<label class="f" style="max-width:170px">Дія<select onchange="voiceDraft.aliases[${i}].act=this.value;render()">${[["auto", "як скажу"], ["on", "увімкнути"], ["off", "вимкнути"], ["toggle", "перемкнути"]].map(([v, l]) => `<option value="${v}" ${(a.act || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label><button class="small danger" onclick="voiceDraft.aliases.splice(${i},1);render()">✕</button></div>
+        ${w ? `<div class="s" style="color:var(--warn);font-size:13px">${w}</div>` : ""}</div>`; }).join("") || `<div class="empty">Немає</div>`}</div>
+      <div class="row"><button onclick="voiceDraft.aliases.push({say:'',key:'',comp:-1,act:'auto'});render()">+ Додати команду</button>
+        <button onclick="voiceAddDevices()">+ Нові пристрої</button>
         <label class="f" style="max-width:260px">Слово-активатор<input value="${esc(d.wake)}" oninput="voiceDraft.wake=this.value"></label>
         <button class="primary" onclick="saveVoice(this)">Зберегти</button></div></div>
 
@@ -912,8 +915,11 @@ function voiceView() {
 }
 async function saveVoice(btn) {
   const d = voiceDraft;
-  if (d.aliases.find((a) => !a.say.trim() || !a.key)) { toast("У кожної назви має бути фраза і пристрій"); return; }
-  const r = await act(btn, () => call("voice_set", { voice: { enabled: d.enabled, aliases: d.aliases, wake: d.wake.split(",").map((w) => w.trim()).filter(Boolean) } }), btn ? "Збережено" : null);
+  const good = d.aliases.filter((a) => speakWords(a.say).length && a.key);
+  const skipped = d.aliases.length - good.length;
+  if (skipped && btn && !confirm(`Рядків без фрази чи пристрою: ${skipped}. Вони не збережуться (латиницю розпізнавач не чує). Зберегти решту?`)) return;
+  const aliases = good.map(({ say, key, comp, act }) => ({ say, key, comp, act }));
+  const r = await act(btn, () => call("voice_set", { voice: { enabled: d.enabled, aliases, auto: false, wake: d.wake.split(",").map((w) => w.trim()).filter(Boolean) } }), btn ? "Збережено" : null);
   if (r) { voice.voice = r.voice; voiceDraft = null; render(); }
 }
 async function voiceTest(btn) {
