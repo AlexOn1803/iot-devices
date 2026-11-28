@@ -100,9 +100,11 @@
 <div id="app" style="display:none">
   <header>
     <h1 id="title">IoT Хаб</h1>
-    <button class="mic" id="micBtn" title="Сказати команду" aria-label="Сказати команду голосом" onclick="micToggle()"></button>
-    <span class="pill" id="hubTemp" title="Температура процесора Raspberry Pi" style="display:none"></span>
-    <span class="pill"><span id="conn" class="dot"></span><span id="connText">підключення…</span></span>
+    <span style="display:flex;align-items:center;gap:10px;flex-wrap:nowrap">
+      <span class="pill" id="hubTemp" title="Температура процесора Raspberry Pi" style="display:none"></span>
+      <button class="mic" id="micBtn" title="Сказати команду" aria-label="Сказати команду голосом" onclick="micToggle()"></button>
+      <span class="pill"><span id="conn" class="dot"></span><span id="connText">підключення…</span></span>
+    </span>
   </header>
   <nav class="tabs" id="tabs"></nav>
   <div id="view"></div>
