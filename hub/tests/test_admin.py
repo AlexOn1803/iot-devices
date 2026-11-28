@@ -206,6 +206,8 @@ async def main():
                       a.get("ok") and saved["voice"]["aliases"] == [{"say": "світло", "key": vkey, "comp": 0, "act": "auto"}])
                 a = await call("voice_test", text="увімкни світло")
                 check("голос: перевірка фрази без сервісу — зрозуміла помилка", not a.get("ok") and "iot-voice" in a.get("error", ""))
+                a = await call("voice_audio", pcm="AAAA")
+                check("голос: мікрофон панелі без сервісу — зрозуміла помилка", not a.get("ok") and "iot-voice" in a.get("error", ""))
                 await call("voice_event", event={"kind": "svc", "stt": "Vosk", "start": True})
                 await call("voice_event", event={"kind": "sat", "id": "s3", "name": "Вітальня", "ip": "10.0.0.7", "online": True})
                 await call("voice_event", event={"kind": "cmd", "sat": "Вітальня", "text": "увімкни світло", "ok": True, "info": "увімкнено: світло"})
@@ -269,6 +271,19 @@ async def main():
                         check("голос: світлодіод синій → виконую → зелений", "listen" in leds and leds[-1] == "ok")
                         rt.cancel()
                         w.close()
+
+                        # кнопка мікрофона в панелі: запис (без «Джарвіс» теж можна) → хаб → iot-voice → дія
+                        import base64
+                        BOARD["comps"][0]["on"] = False
+                        wf = wave.open(wav)
+                        pcm = wf.readframes(wf.getnframes())
+                        a = await call("voice_audio", pcm=base64.b64encode(pcm).decode(), req="mic1")
+                        check("голос: запис з мікрофона панелі прийнято", a.get("ok") or print(a))
+                        got = await wait_for(lambda: BOARD["comps"][0]["on"], 20)
+                        check("голос: команда з мікрофона панелі увімкнула реле", got)
+                        await asyncio.sleep(0.5)
+                        a = await call("voice_get")
+                        check("голос: результат мікрофона панелі в журналі", a["log"][0]["sat"] == "панель · мікрофон" and a["log"][0]["ok"])
 
                         # оновлення прошивки плати-«вуха» по Wi-Fi: хаб → iot-voice → плата (файл — з кешу хаба)
                         import hashlib

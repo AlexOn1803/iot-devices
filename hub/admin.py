@@ -83,6 +83,7 @@ class Admin:
         self.voice_log = collections.deque(maxlen=30)   # останні голосові команди (лише в пам'яті)
         self.voice_sats = {}                             # плати-«вуха»: id -> {name, ip, online, at}
         self.voice_svc = {}                              # сервіс iot-voice: {"at", "stt"} (шле раз на хвилину)
+        self.voice_reply = None                          # як надіслати повідомлення саме сервісу iot-voice
 
     @property
     def data(self):
@@ -99,6 +100,8 @@ class Admin:
         fn = getattr(self, "on_" + t, None)
         if fn is None:
             return False
+        if t == "voice_event" and (msg.get("event") or {}).get("kind") == "svc":
+            self.voice_reply = reply       # з'єднання сервісу iot-voice — йому віддаємо записи з мікрофона панелі
         try:
             res = await fn(msg) or {}
             await reply(dict({"t": "ack", "id": msg.get("id"), "ok": True}, **res))
@@ -733,6 +736,22 @@ class Admin:
         self.hub.broadcast({"t": "voice_ota", "sat": sat["id"], "board": "voice-esp32s3"})
         return {}
 
+    async def on_voice_audio(self, msg):
+        """Запис з мікрофона панелі (телефон, екран Pi): PCM16 16 кГц у base64 → сервісу iot-voice."""
+        pcm = msg.get("pcm") or ""
+        if not isinstance(pcm, str) or not pcm:
+            raise ValueError("Порожній запис")
+        if len(pcm) > 1_500_000:
+            raise ValueError("Запис задовгий (до ~30 с)")
+        if not self.voice_reply or time.time() * 1000 - (self.voice_svc.get("at") or 0) > 150_000:
+            raise IOError("Голосовий сервіс iot-voice не на зв'язку")
+        try:
+            await self.voice_reply({"t": "voice_audio", "pcm": pcm, "req": str(msg.get("req") or "")[:40]})
+        except Exception:
+            self.voice_reply = None
+            raise IOError("Голосовий сервіс iot-voice не на зв'язку")
+        return {}
+
     async def on_voice_install(self, msg):
         """Встановити сервіс iot-voice на Pi з панелі: службою оновлення хаба (вона працює від root)."""
         with open("/etc/iot-hub/voice-install", "w") as f:
@@ -786,7 +805,7 @@ class Admin:
             sid = str(ev.get("id") or ev.get("name") or "?")
             self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "online", "at")}
         else:
-            self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})
+            self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})   # req лише в розсилці
         self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})
         return {}
 

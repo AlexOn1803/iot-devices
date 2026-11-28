@@ -63,6 +63,7 @@ class HubLink:
         self.wait = {}
         self.on_test = None     # callback(text) — перевірка фрази з панелі
         self.on_ota = None      # callback(msg) — оновити прошивку плати
+        self.on_audio = None    # callback(msg) — запис з мікрофона панелі
         self.stt = "vosk"
         self.started = True
 
@@ -111,6 +112,8 @@ class HubLink:
             self.voice = m.get("voice") or self.voice
         elif t == "voice_test" and self.on_test:
             asyncio.get_event_loop().create_task(self.on_test(m.get("text", "")))
+        elif t == "voice_audio" and self.on_audio:
+            asyncio.get_event_loop().create_task(self.on_audio(m))
         elif t == "voice_ota" and self.on_ota:
             asyncio.get_event_loop().create_task(self.on_ota(m))
         elif t == "ack":
@@ -445,6 +448,7 @@ class Service:
         self.hub = HubLink(cfg["hub"])
         self.hub.on_test = self.test_phrase
         self.hub.on_ota = self.update_board
+        self.hub.on_audio = self.panel_audio
         self.engines = Engines(cfg)
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
         from concurrent.futures import ThreadPoolExecutor
@@ -464,6 +468,51 @@ class Service:
             await s.led("ok" if ok else "err", text=info[:120])
             s.led_now = None
         await self.hub.event({"kind": "cmd", "sat": "панель", "text": text, "ok": ok, "info": info})
+
+    def recognize(self, pcm: bytes) -> str:
+        """Розпізнати цілий запис (Vosk)."""
+        r = self.engines.recognizer()
+        for i in range(0, len(pcm), 8000):
+            r.AcceptWaveform(pcm[i:i + 8000])
+        return json.loads(r.FinalResult()).get("text", "")
+
+    async def panel_audio(self, m):
+        """Кнопка мікрофона в панелі: команда без слова «Джарвіс» (можна й з ним)."""
+        import base64
+        req = m.get("req") or ""
+        hub, v = self.hub, self.hub.voice or {}
+        loop = asyncio.get_event_loop()
+        try:
+            pcm = base64.b64decode(m.get("pcm") or "")
+            text = await loop.run_in_executor(self.pool, self.recognize, pcm)
+        except Exception as e:
+            log.warning("мікрофон панелі: %s", e)
+            text = ""
+        heard = text
+        aliases, auto = v.get("aliases") or [], v.get("auto", True) is not False
+        _, rest = intents.split_wake(text, tuple(v.get("wake") or intents.WAKE))
+        res = intents.parse(" ".join(rest), hub.devices, hub.states, aliases, auto=auto) if text else             {"ok": False, "error": "нічого не почув"}
+        if not res["ok"] and self.engines.whisper_name and pcm:
+            try:
+                wt = await loop.run_in_executor(self.pool, self.engines.whisper_text, pcm)
+            except Exception as e:
+                wt = ""
+                log.warning("whisper: %s", e)
+            if wt:
+                _, rest2 = intents.split_wake(wt, tuple(v.get("wake") or intents.WAKE))
+                r2 = intents.parse(" ".join(rest2), hub.devices, hub.states, aliases, auto=auto)
+                heard = "%s  (Whisper: %s)" % (text, wt) if text else wt
+                if r2["ok"]:
+                    res = r2
+        if res["ok"]:
+            if v.get("enabled", True) is False:
+                ok, info = False, "голосове керування вимкнено в панелі"
+            else:
+                ok, info = await hub.execute(res)
+        else:
+            ok, info = False, res["error"]
+        log.info("[мікрофон панелі] «%s» → %s %s", heard, "OK" if ok else "ПОМИЛКА", info)
+        await hub.event({"kind": "cmd", "sat": "панель · мікрофон", "text": heard or "(тиша)", "ok": ok, "info": info, "req": req})
 
     async def update_board(self, m):
         s = next((x for x in self.sessions if x.info.get("id") == m.get("sat")), None)
