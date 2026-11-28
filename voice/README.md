@@ -44,18 +44,14 @@ ESP32-S3 SuperMini + INMP441 ──звук по Wi-Fi (TCP 8381)──► Pi: i
 
 ## Встановлення
 
-1. **Pi** (один раз, по SSH; хаб уже має бути встановлений):
+1. **Pi**: панель → вкладка **Голос** → **Встановити на Pi**. Pi сама завантажить Vosk і українську модель (~140 МБ), а також Whisper `base` як запасний розпізнавач (можна вибрати `small` або без Whisper). Те саме по SSH:
    ```
    curl -fsSL https://raw.githubusercontent.com/AlexOn1803/iot-devices/dev/voice/install.sh | sudo bash
    ```
-   Інсталятор ставить Vosk і українську модель (~140 МБ), а також Whisper `base` як запасний розпізнавач.
-   - Без Whisper: `IOT_VOICE_WHISPER=0`.
-   - Точніший, але повільніший Whisper: `IOT_VOICE_WHISPER=small`.
-
    Далі «Оновити хаб» у панелі оновлює і цей сервіс. Налаштування лежать у `/etc/iot-hub/voice.json`, журнал: `journalctl -u iot-voice -f`.
-2. **Плата**: відкрий `firmware/voice_s3/voice_s3.ino` в Arduino IDE.
-   - Плата **ESP32S3 Dev Module**, **USB CDC On Boot: Enabled**, PSRAM: QSPI.
-   - Проший.
+2. **Плата**: панель → **Голос** → **Прошити плату-«вухо»**. Плату можна вставити в USB Raspberry Pi або в USB комп'ютера (Chrome/Edge, через адресу ретранслятора https://…workers.dev). Готова прошивка `voice-esp32s3-full.bin` береться з релізу beta.
+   - Або вручну в Arduino IDE: `firmware/voice_s3/voice_s3.ino`, плата **ESP32S3 Dev Module**, **USB CDC On Boot: Enabled**, Partition Scheme — типова (з OTA).
+   - Нові версії ставляться по Wi-Fi: **Голос** → **Стан** → **Оновити до …**. Pi надсилає прошивку на плату тим самим з'єднанням, що й звук, і перевіряє md5.
 3. **Wi-Fi**: плата підніме точку доступу **IoT-Voice-xxxx** (пароль `iotvoice1`). Підключись до неї з телефона, вибери домашню мережу й збережи. Pi плата знайде сама (mDNS); якщо ні, впиши IP Pi на тій самій сторінці.
 4. **Перевірка**: у панелі на вкладці **Голос** плата має бути «слухає». Скажи «Джарвіс, …» і дивись «Останні команди».
 

@@ -9,9 +9,16 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <ESP_I2S.h>
+#include <Update.h>
 #include "config.h"
 
-#define FW_VERSION "1.0"
+// версію підставляє збірка на GitHub (fw_version.h); зібрана вручну в Arduino IDE — «dev»
+#if __has_include("fw_version.h")
+#include "fw_version.h"
+#endif
+#ifndef FW_VERSION
+#define FW_VERSION "dev"
+#endif
 #define RATE 16000
 #define CHUNK 512            // семплів у кадрі (32 мс)
 
@@ -202,10 +209,51 @@ void connectPi() {
   rxLine = "";
 }
 
+// Оновлення по Wi-Fi: Pi надсилає рядок {"ota":<розмір>,"md5":"…"} і одразу за ним саму прошивку тим самим з'єднанням
+void otaReceive(const String &line) {
+  int p = line.indexOf("\"ota\":");
+  size_t size = line.substring(p + 6).toInt();
+  int m = line.indexOf("\"md5\":\"");
+  String md5 = m >= 0 ? line.substring(m + 7, m + 39) : "";
+  Serial.printf("Оновлення прошивки: %u байт\n", (unsigned)size);
+  if (!size || !Update.begin(size, U_FLASH)) {
+    sendJson(String("{\"ota_err\":\"") + (size ? Update.errorString() : "розмір 0") + "\"}");
+    return;
+  }
+  if (md5.length() == 32) Update.setMD5(md5.c_str());
+  static uint8_t buf[4096];
+  size_t got = 0;
+  int lastPct = -1;
+  uint32_t lastData = millis();
+  while (got < size && pi.connected() && millis() - lastData < 15000) {
+    int n = pi.read(buf, min(sizeof(buf), size - got));
+    if (n <= 0) { delay(2); continue; }
+    lastData = millis();
+    if (Update.write(buf, n) != (size_t)n) break;
+    got += n;
+    int pct = got * 100 / size;
+    ledColor(0, (pct & 1) ? 160 : 90, 255);    // блакитне мерехтіння — йде оновлення
+    if (pct / 10 != lastPct / 10) { lastPct = pct; sendJson("{\"ota_pct\":" + String(pct) + "}"); }
+  }
+  if (got == size && Update.end(true)) {
+    sendJson("{\"ota_ok\":1}");
+    pi.flush();
+    Serial.println("Прошивку оновлено, перезапуск");
+    delay(500);
+    ESP.restart();
+  }
+  String err = got < size ? "обірвалось на " + String(got * 100 / size) + "%" : String(Update.errorString());
+  Update.abort();
+  Serial.println("Оновлення не вдалося: " + err);
+  sendJson("{\"ota_err\":\"" + err + "\"}");
+  setLed(L_ERR);
+}
+
 void readPi() {
   while (pi.available()) {
     char c = pi.read();
     if (c != '\n') { if (rxLine.length() < 300) rxLine += c; continue; }
+    if (rxLine.indexOf("\"ota\":") >= 0) { String l = rxLine; rxLine = ""; otaReceive(l); return; }
     int p = rxLine.indexOf("\"led\":\"");
     if (p >= 0) {
       String m = rxLine.substring(p + 7, rxLine.indexOf('"', p + 7));

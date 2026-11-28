@@ -295,8 +295,14 @@ if [ -z "$RELAY" ] || [ "${IOTHUB_REDEPLOY:-}" = 1 ] || [ "$REV" != "$OLD_REV" ]
   fi
 fi
 
-# голосове керування: якщо сервіс уже встановлено — оновити і його код (без важких пакетів і моделей)
-if [ -f /etc/systemd/system/iot-voice.service ]; then
+# голосове керування:
+#  - панель попросила встановити (кнопка у вкладці «Голос») — повне встановлення з моделями;
+#  - сервіс уже стоїть — оновити лише його код (без важких пакетів і моделей)
+if [ -f /etc/iot-hub/voice-install ]; then
+  W=$(tr -cd 'a-z0-9' < /etc/iot-hub/voice-install); rm -f /etc/iot-hub/voice-install
+  say "Встановлення голосового сервісу iot-voice"
+  curl -fsSL "$RAW/voice/install.sh" | IOT_VOICE_BRANCH="$BRANCH" IOT_VOICE_WHISPER="${W:-base}" bash || echo "iot-voice: встановлення не вдалося"
+elif [ -f /etc/systemd/system/iot-voice.service ]; then
   say "Голосовий сервіс iot-voice"
   curl -fsSL "$RAW/voice/install.sh" | IOT_VOICE_BRANCH="$BRANCH" IOT_VOICE_QUICK=1 bash || echo "iot-voice: оновлення не вдалося"
 fi

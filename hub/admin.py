@@ -342,6 +342,22 @@ class Admin:
             pass   # плата перезавантажується й рве з'єднання
         return {}
 
+    async def release_versions(self):
+        """version.json з релізу каналу: {"fw", "voice", …}; кеш на 10 хв."""
+        ch = self.data.get("channel", "beta")
+        c = getattr(self, "_ver_cache", None)
+        if c and c[0] == ch and time.time() - c[1] < 600:
+            return c[2]
+        url = "https://github.com/%s/releases/download/%s/version.json" % (REPO, ch)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as s:
+                async with s.get(url) as r:
+                    v = json.loads(await r.text())
+        except Exception:
+            return {}
+        self._ver_cache = (ch, time.time(), v)
+        return v
+
     async def latest_fw(self):
         ch = self.data.get("channel", "beta")
         url = "https://github.com/%s/releases/download/%s/version.json" % (REPO, ch)
@@ -480,20 +496,25 @@ class Admin:
     FW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fw")
     CHIP_BOARD = {"ESP32-C3": "esp32c3", "ESP32-S3": "esp32s3", "ESP32-S2": "esp32s2", "ESP32": "esp32", "ESP8266": "esp8266"}
 
-    async def fw_file(self, board):
-        """Повна прошивка (з завантажувачем) з GitHub, кешується на Pi на годину."""
-        if board not in ("esp32c3", "esp32", "esp32s3", "esp32s2", "esp8266", "esp01"):
+    async def fw_file(self, board, part="full"):
+        """Прошивка з GitHub, кешується на Pi на годину.
+        board — плата універсальної прошивки (esp32c3…) або «voice-esp32s3» (плата-«вухо»);
+        part — full (з завантажувачем, для USB з адреси 0x0) або ota (лише програма, для оновлення по Wi-Fi)."""
+        if board not in ("esp32c3", "esp32", "esp32s3", "esp32s2", "esp8266", "esp01", "voice-esp32s3"):
             raise ValueError("Невідома плата: %s" % board)
+        if part not in ("full", "ota"):
+            raise ValueError("Невідомий файл прошивки: %s" % part)
         ch = self.data.get("channel", "beta")
         os.makedirs(self.FW_DIR, exist_ok=True)
-        path = os.path.join(self.FW_DIR, "%s-%s-full.bin" % (ch, board))
+        path = os.path.join(self.FW_DIR, "%s-%s-%s.bin" % (ch, board, part))
         if os.path.exists(path) and time.time() - os.path.getmtime(path) < 3600:
             return path
-        url = "https://github.com/%s/releases/download/%s/iot-%s-full.bin" % (REPO, ch, board)
+        asset = ("%s-%s.bin" if board.startswith("voice-") else "iot-%s-%s.bin") % (board, part)
+        url = "https://github.com/%s/releases/download/%s/%s" % (REPO, ch, asset)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as s:
             async with s.get(url) as r:
                 if r.status >= 300:
-                    raise IOError("Не вдалося завантажити прошивку (%d)" % r.status)
+                    raise IOError("Не вдалося завантажити прошивку %s (%d) — можливо, її ще немає в релізі %s" % (asset, r.status, ch))
                 blob = await r.read()
         if len(blob) < 100000 or blob[0] != 0xE9:
             raise IOError("Завантажено не прошивку")
@@ -505,7 +526,7 @@ class Admin:
     async def on_fw_get(self, msg):
         """Шматок прошивки для браузерної прошивки (Web Serial) — працює й через ретранслятор."""
         import base64
-        path = await self.fw_file(msg.get("board", ""))
+        path = await self.fw_file(msg.get("board", ""), msg.get("part") or "full")
         off, n = int(msg.get("off", 0)), 192 * 1024
         with open(path, "rb") as f:
             f.seek(off)
@@ -576,6 +597,10 @@ class Admin:
             size = re.search(r"Detected flash size: (\d+)MB", info)
             if board == "esp8266" and size and int(size.group(1)) <= 1:
                 board = "esp01"
+            if msg.get("fw") == "voice":       # плата-«вухо» для голосового керування
+                if board != "esp32s3":
+                    raise IOError("Голосова прошивка лише для ESP32-S3, а під'єднано %s" % m.group(1))
+                board = "voice-esp32s3"
             say("Плата %s — завантажую прошивку…" % board)
             path = await self.fw_file(board)
             say("Прошиваю…", 0)
@@ -626,7 +651,7 @@ class Admin:
 
     async def on_hub_update(self, msg):
         sha = msg.get("sha") or ""
-        if not re.fullmatch(r"[0-9a-f]{7,40}", sha):
+        if not re.fullmatch(r"[0-9a-f]{7,40}|dev|main", sha):
             raise ValueError("Невідома версія")
         with open("/etc/iot-hub/update-target", "w") as f:
             f.write(sha)
@@ -692,7 +717,29 @@ class Admin:
                 "svc": self.voice_svc, "now": int(time.time() * 1000)}
 
     async def on_voice_get(self, msg):
-        return self.voice_msg()
+        out = self.voice_msg()
+        out["latest"] = (await self.release_versions()).get("voice")
+        out["installed"] = os.path.exists("/etc/systemd/system/iot-voice.service")
+        return out
+
+    async def on_voice_ota(self, msg):
+        """Оновити прошивку плати-«вуха» по Wi-Fi: сервіс iot-voice бере файл у хаба (fw_get) і шле на плату."""
+        sat = self.voice_sats.get(str(msg.get("sat") or ""))
+        if not sat or not sat.get("online"):
+            raise IOError("Плата не на зв'язку")
+        await self.fw_file("voice-esp32s3", "ota")        # завантажити заздалегідь — щоб помилка була тут, а не на платі
+        self.hub.broadcast({"t": "voice_ota", "sat": sat["id"], "board": "voice-esp32s3"})
+        return {}
+
+    async def on_voice_install(self, msg):
+        """Встановити сервіс iot-voice на Pi з панелі: службою оновлення хаба (вона працює від root)."""
+        with open("/etc/iot-hub/voice-install", "w") as f:
+            f.write(str(msg.get("whisper") or "base"))
+        sha = self._installed().get("sha") or ""
+        res = await self.on_hub_update({"sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else
+                                        ("main" if self.data.get("channel") == "latest" else "dev")})
+        log.warning("voice service install started from panel")
+        return res
 
     async def on_voice_set(self, msg):
         v = msg.get("voice") or {}
@@ -721,6 +768,15 @@ class Admin:
             if ev.get("start"):
                 self.voice_sats = {}       # сервіс перезапустився — плати підключаться заново
             self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values()), "svc": self.voice_svc})
+            return {}
+        if ev.get("kind") == "ota":            # хід оновлення прошивки плати-«вуха»
+            sat = self.voice_sats.get(str(ev.get("id") or ""))
+            if sat is not None:
+                sat["ota"] = {"text": ev.get("text"), "pct": ev.get("pct"), "done": ev.get("done"), "at": ev["at"]}
+            if ev.get("done") is not None:
+                self.voice_log.appendleft({"sat": ev.get("sat"), "text": "оновлення прошивки", "ok": bool(ev["done"]),
+                                           "info": ev.get("text"), "at": ev["at"]})
+            self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})
             return {}
         if ev.get("kind") == "sat":
             sid = str(ev.get("id") or ev.get("name") or "?")

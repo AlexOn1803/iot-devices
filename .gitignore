@@ -14,3 +14,4 @@ __pycache__/
 .wrangler/
 node_modules/
 hub/fw/
+firmware/voice_s3/fw_version.h

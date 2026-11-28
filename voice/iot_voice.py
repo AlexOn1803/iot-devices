@@ -62,6 +62,7 @@ class HubLink:
         self.n = 0
         self.wait = {}
         self.on_test = None     # callback(text) — перевірка фрази з панелі
+        self.on_ota = None      # callback(msg) — оновити прошивку плати
         self.stt = "vosk"
         self.started = True
 
@@ -110,12 +111,30 @@ class HubLink:
             self.voice = m.get("voice") or self.voice
         elif t == "voice_test" and self.on_test:
             asyncio.get_event_loop().create_task(self.on_test(m.get("text", "")))
+        elif t == "voice_ota" and self.on_ota:
+            asyncio.get_event_loop().create_task(self.on_ota(m))
         elif t == "ack":
             if isinstance(m.get("voice"), dict):
                 self.voice = m["voice"]
             f = self.wait.pop(m.get("id"), None)
             if f and not f.done():
                 f.set_result(m)
+
+    async def firmware(self, board, part="ota"):
+        """Файл прошивки з хаба (хаб сам бере його з релізу на GitHub і кешує)."""
+        import base64
+        off, size, out = 0, 1, bytearray()
+        while off < size:
+            a = await self.send({"t": "fw_get", "board": board, "part": part, "off": off}, timeout=150)
+            if not a.get("ok"):
+                raise IOError(a.get("error") or "хаб не віддав прошивку")
+            size = a["size"]
+            chunk = base64.b64decode(a["data"])
+            if not chunk:
+                break
+            out += chunk
+            off += len(chunk)
+        return bytes(out)
 
     async def send(self, msg, wait=True, timeout=8):
         if not self.connected:
@@ -217,12 +236,15 @@ class Session:
         self.noise = 300.0
         self.quiet = 0
         self.led_now = None
+        self.ota = False
 
     @property
     def name(self):
         return self.info.get("name") or self.info.get("id") or "плата"
 
     async def led(self, mode, **extra):
+        if self.ota:          # під час оновлення в з'єднанні йде прошивка — нічого не вклинюємо
+            return
         if mode == self.led_now and not extra:
             return
         self.led_now = mode
@@ -354,6 +376,23 @@ class Session:
         await hub.event({"kind": "cmd", "sat": self.name, "text": heard, "ok": ok, "info": info})
         self.state = self.IDLE
 
+    async def send_firmware(self, blob):
+        import hashlib
+        self.ota = True
+        try:
+            hdr = json.dumps({"ota": len(blob), "md5": hashlib.md5(blob).hexdigest()}) + "\n"
+            self.writer.write(hdr.encode())
+            for i in range(0, len(blob), 8192):
+                self.writer.write(blob[i:i + 8192])
+                await self.writer.drain()
+        except Exception:
+            self.ota = False
+            raise
+
+    async def ota_event(self, text, pct=None, done=None):
+        hub = self.svc.hub
+        await hub.event({"kind": "ota", "id": self.info.get("id"), "sat": self.name, "text": text, "pct": pct, "done": done})
+
     async def ptt(self):
         """Кнопка на платі: слухати команду без слова «Джарвіс»."""
         if self.state in (self.IDLE, self.HEARD):
@@ -383,6 +422,13 @@ class Session:
                         await self.led("idle" if self.svc.hub.connected else "nohub")
                     if j.get("ptt"):
                         await self.ptt()
+                    if "ota_pct" in j:
+                        await self.ota_event("Оновлення прошивки… %d%%" % j["ota_pct"], j["ota_pct"])
+                    if j.get("ota_ok"):
+                        await self.ota_event("Прошивку оновлено, плата перезапускається", 100, True)
+                    if "ota_err" in j:
+                        self.ota = False
+                        await self.ota_event("Оновлення не вдалося: %s" % j["ota_err"], None, False)
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
             pass
         except Exception as e:
@@ -398,6 +444,7 @@ class Service:
         self.cfg = cfg
         self.hub = HubLink(cfg["hub"])
         self.hub.on_test = self.test_phrase
+        self.hub.on_ota = self.update_board
         self.engines = Engines(cfg)
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
         from concurrent.futures import ThreadPoolExecutor
@@ -416,6 +463,22 @@ class Service:
             await s.led("ok" if ok else "err", text=info[:120])
             s.led_now = None
         await self.hub.event({"kind": "cmd", "sat": "панель", "text": text, "ok": ok, "info": info})
+
+    async def update_board(self, m):
+        s = next((x for x in self.sessions if x.info.get("id") == m.get("sat")), None)
+        if s is None:
+            return
+        try:
+            await s.ota_event("Завантажую прошивку з хаба…", 0)
+            blob = await self.hub.firmware(m.get("board") or "voice-esp32s3", "ota")
+            if len(blob) < 100000 or blob[0] != 0xE9:
+                raise IOError("отримано не прошивку")
+            await s.ota_event("Надсилаю на плату (%d КБ)…" % (len(blob) // 1024), 5)
+            await s.send_firmware(blob)
+            log.info("прошивку (%d Б) надіслано на %s", len(blob), s.name)
+        except Exception as e:
+            log.warning("оновлення %s: %s", s.name, e)
+            await s.ota_event("Оновлення не вдалося: %s" % e, None, False)
 
     async def client(self, reader, writer):
         s = Session(self, reader, writer)

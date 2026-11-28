@@ -214,6 +214,12 @@ async def main():
                       and a["sats"][0]["online"] and a["log"][0]["text"] == "увімкни світло")
                 a = await call("voice_test", text="увімкни світло")
                 check("голос: перевірка фрази передається сервісу", a.get("ok"))
+                a = await call("voice_ota", sat="nope")
+                check("голос: оновлення плати, якої немає, — зрозуміла помилка", not a.get("ok") and "зв'язку" in a.get("error", ""))
+                a = await call("fw_get", board="voice-esp32s3", part="nope")
+                check("голос: невідомий файл прошивки відхилено", not a.get("ok"))
+                a = await call("usb_flash", port="/dev/sda", fw="voice")
+                check("голос: прошивка через USB лише на порт плати", not a.get("ok"))
 
                 # справжній сервіс iot-voice (потрібні vosk і модель): IOT_VOICE_E2E="<тека моделі>;<wav «Джарвіс, увімкни світло»>"
                 e2e = os.environ.get("IOT_VOICE_E2E")
@@ -263,6 +269,47 @@ async def main():
                         check("голос: світлодіод синій → виконую → зелений", "listen" in leds and leds[-1] == "ok")
                         rt.cancel()
                         w.close()
+
+                        # оновлення прошивки плати-«вуха» по Wi-Fi: хаб → iot-voice → плата (файл — з кешу хаба)
+                        import hashlib
+                        fw_dir = os.path.join(ROOT, "hub", "fw")
+                        os.makedirs(fw_dir, exist_ok=True)
+                        fw_path = os.path.join(fw_dir, "beta-voice-esp32s3-ota.bin")
+                        blob = b"\xE9" + os.urandom(300 * 1024)
+                        open(fw_path, "wb").write(blob)
+                        r, w = await asyncio.open_connection("127.0.0.1", 17830)
+                        h = json.dumps({"id": "s3ota", "name": "Спальня", "fw": "1.0.1"}).encode()
+                        w.write(b"J" + struct.pack("<H", len(h)) + h)
+                        await w.drain()
+                        a = {}
+                        for _ in range(20):         # плата має з'явитися в хабі (подію шле iot-voice)
+                            a = await call("voice_ota", sat="s3ota")
+                            if a.get("ok") or "зв'язку" not in a.get("error", ""):
+                                break
+                            await asyncio.sleep(0.3)
+                        check("голос: оновлення плати запущено", a.get("ok") or print(a))
+                        got_ok = False
+                        try:
+                            for _ in range(10):
+                                ln = json.loads(await asyncio.wait_for(r.readline(), 30))
+                                if "ota" in ln:
+                                    data = await asyncio.wait_for(r.readexactly(ln["ota"]), 30)
+                                    got_ok = data == blob and ln["md5"] == hashlib.md5(blob).hexdigest()
+                                    break
+                        except (asyncio.TimeoutError, ValueError):
+                            pass
+                        check("голос: плата отримала прошивку цілою (розмір і md5)", got_ok)
+                        for j in ({"ota_pct": 50}, {"ota_ok": 1}):
+                            b = json.dumps(j).encode()
+                            w.write(b"J" + struct.pack("<H", len(b)) + b)
+                        await w.drain()
+                        await asyncio.sleep(1)
+                        a = await call("voice_get")
+                        sat = next((x for x in a.get("sats", []) if x.get("id") == "s3ota"), {})
+                        check("голос: хаб знає, що оновлення пройшло", (sat.get("ota") or {}).get("done") is True
+                              and a["log"][0]["text"] == "оновлення прошивки" and a["log"][0]["ok"])
+                        w.close()
+                        os.remove(fw_path)
                     finally:
                         vproc.terminate()
     finally:

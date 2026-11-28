@@ -167,9 +167,45 @@ jobs:
           path: firmware/esp/.pio/build/${{ matrix.board }}/firmware.elf
           retention-days: 30
 
+  voice-firmware:
+    # плата-«вухо» для голосового керування (Arduino-скетч, ядро esp32 3.x)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+          key: arduino-esp32-3.0.0
+
+      - name: Install ESP32 core
+        run: |
+          U=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $U
+          arduino-cli core install esp32:esp32@3.0.0 --additional-urls $U
+
+      - name: Build voice firmware
+        run: |
+          set -e
+          echo '#define FW_VERSION "1.0.${{ github.run_number }}"' > firmware/voice_s3/fw_version.h
+          arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc --output-dir build firmware/voice_s3
+          mkdir -p fw-voice
+          # повний образ ядро добиває 0xFF до 4 МБ — хвіст не потрібен (стерта флеш і так 0xFF)
+          python3 -c "import sys;d=open(sys.argv[1],'rb').read().rstrip(b'\xff');open(sys.argv[2],'wb').write(d+b'\xff'*(-len(d)%4))" build/voice_s3.ino.merged.bin fw-voice/voice-esp32s3-full.bin
+          cp build/voice_s3.ino.bin fw-voice/voice-esp32s3-ota.bin
+          ls -la fw-voice
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fw-voice
+          path: fw-voice/*.bin
+
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [app, firmware, tuya-protocol]
+    needs: [app, firmware, voice-firmware, tuya-protocol]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -184,7 +220,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo '{"fw":"1.0.${{ github.run_number }}","app":"1.0.${{ github.run_number }}","boards":["esp32c3","esp32","esp32s3","esp32s2","esp8266","esp01"]}' > out/version.json
+          echo '{"fw":"1.0.${{ github.run_number }}","app":"1.0.${{ github.run_number }}","voice":"1.0.${{ github.run_number }}","boards":["esp32c3","esp32","esp32s3","esp32s2","esp8266","esp01"]}' > out/version.json
           ls -la out
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest out/*.apk out/*.bin out/version.json \
@@ -195,13 +231,14 @@ jobs:
           - **iot-devices.apk** — додаток для Android.
           - **iot-<плата>-full.bin** — прошивка для першого запису по USB з адреси 0x0 (додаток прошиває сам через USB-OTG).
           - **iot-<плата>-ota.bin** — для оновлення по Wi-Fi.
-          - Плати: esp32c3, esp32, esp32s3, esp32s2, esp8266 (Wemos D1 mini, NodeMCU), esp01 (ESP-01/01S)."
+          - Плати: esp32c3, esp32, esp32s3, esp32s2, esp8266 (Wemos D1 mini, NodeMCU), esp01 (ESP-01/01S).
+          - **voice-esp32s3-full.bin / -ota.bin** — плата-«вухо» для голосового керування (ESP32-S3 + INMP441)."
           gh release edit latest --draft=false --latest || true
 
   beta:
     # гілка dev — бета-канал: окремий реліз «beta», стабільний «latest» не чіпаємо
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
-    needs: [app, firmware, tuya-protocol]
+    needs: [app, firmware, voice-firmware, tuya-protocol]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -217,7 +254,7 @@ jobs:
         run: |
           mv out/iot-devices.apk out/iot-devices-beta.apk
           # прошивки плат теж у беті — бета-додаток оновлює плати саме звідси
-          echo '{"fw":"1.0.${{ github.run_number }}","app":"1.0.${{ github.run_number }}","boards":["esp32c3","esp32","esp32s3","esp32s2","esp8266","esp01"]}' > out/version.json
+          echo '{"fw":"1.0.${{ github.run_number }}","app":"1.0.${{ github.run_number }}","voice":"1.0.${{ github.run_number }}","boards":["esp32c3","esp32","esp32s3","esp32s2","esp8266","esp01"]}' > out/version.json
           gh release delete beta --yes --cleanup-tag || true
           gh release create beta out/iot-devices-beta.apk out/*.bin out/version.json \
             --target ${{ github.sha }} --prerelease --latest=false \

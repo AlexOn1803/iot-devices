@@ -810,7 +810,25 @@ function voiceNames() {
 function voiceStatHtml() {
   const svcOn = voice.svc && voice.svc.at && Date.now() + voiceSkew - voice.svc.at < 150000;
   return `<div class="status ${svcOn ? "acc" : "bad"}">${svcOn ? `Голосовий сервіс на Pi працює · ${esc(voice.svc.stt || "Vosk")}` : "Голосовий сервіс iot-voice не на зв'язку — встанови його на Pi (картка внизу)"}</div>
-      <div class="list">${(voice.sats || []).map((s) => `<div class="item"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div><div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}</div></div></div>`).join("") || `<div class="empty">Плат-«вух» ще не було на зв'язку</div>`}</div>`;
+      <div class="list">${(voice.sats || []).map(satHtml).join("") || `<div class="empty">Плат-«вух» ще не було на зв'язку</div>`}</div>`;
+}
+function satHtml(s) {
+  const o = s.ota && (s.ota.done == null || Date.now() + voiceSkew - s.ota.at < 120000) ? s.ota : null;
+  const newer = voice.latest && s.fw && s.fw !== voice.latest;
+  const btn = s.online && !(o && o.done == null) && voice.latest
+    ? `<button class="small ${newer ? "primary" : ""}" onclick="voiceOta('${esc(s.id)}',this)">${newer ? "Оновити до " + esc(voice.latest) : "Перепрошити"}</button>` : "";
+  return `<div class="item"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
+    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
+    ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}</div>${btn}</div>`;
+}
+async function voiceOta(id, btn) {
+  if (!confirm("Оновити прошивку голосової плати по Wi-Fi? Вона перезапуститься (~1 хв).")) return;
+  if (await act(btn, () => call("voice_ota", { sat: id }, 150000))) toast("Оновлення почалось");
+}
+async function voiceInstall(btn) {
+  const w = $("vWhisper").value;
+  if (!confirm("Встановити голосовий сервіс на Pi? Pi завантажить ~250 МБ (Vosk, українська модель" + (w ? ", Whisper" : "") + ") — кілька хвилин. Панель на хвилину втратить зв'язок.")) return;
+  if (await act(btn, () => call("voice_install", { whisper: w || "0" }), "Встановлення запущено")) { updText = "Встановлення запущено…"; render(); updPoll(); }
 }
 function voiceLogHtml() {
   return (voice.log || []).map((e) => `<div class="item"><div class="t"><div>${e.ok ? "✓" : "✗"} «${esc(e.text)}»</div><div class="s ${e.ok ? "acc" : ""}">${esc(e.info || "")} · ${esc(e.sat || "")} · ${vtime(e.at)}</div></div></div>`).join("") || `<div class="empty">Ще нічого не казали</div>`;
@@ -845,9 +863,25 @@ function voiceView() {
 
     <div class="card"><h3>Останні команди</h3><div class="list" id="vLog">${voiceLogHtml()}</div></div>
 
-    <div class="card"><h3>Встановлення на Pi</h3><div class="muted">Один раз по SSH (≈250 МБ: Vosk і українська модель; оновлення — та сама команда):</div>
-      <code style="user-select:all;word-break:break-all">curl -fsSL https://raw.githubusercontent.com/AlexOn1803/iot-devices/${branch}/voice/install.sh | sudo bash</code>
-      <div class="muted">Плата-«вухо»: ESP32-S3 + мікрофон INMP441 + адресний світлодіод WS2812, скетч <code>firmware/voice_s3</code> у репозиторії.</div></div>
+    <div class="card"><h3>Голосовий сервіс на Pi</h3>
+      ${voice.installed ? `<div class="muted">Встановлено. Оновлюється разом із хабом: «Налаштування» → «Оновлення хаба».</div>`
+        : `<div class="muted">Ще не встановлено. Pi завантажить Vosk і українську модель (~250 МБ, кілька хвилин), далі все працює без інтернету.</div>
+      <div class="row"><label class="f" style="max-width:260px">Запасний розпізнавач Whisper<select id="vWhisper"><option value="base">base (рекомендовано)</option><option value="small">small — точніший, повільніший</option><option value="">без Whisper</option></select></label>
+        <button class="primary" onclick="voiceInstall(this)">Встановити на Pi</button></div>`}
+      ${updText != null ? `<pre class="out" id="updOut">${esc(updText)}</pre>` : ""}
+      <div class="muted">Або по SSH: <code style="user-select:all;word-break:break-all">curl -fsSL https://raw.githubusercontent.com/AlexOn1803/iot-devices/${branch}/voice/install.sh | sudo bash</code></div></div>
+
+    <div class="card"><h3>Прошити плату-«вухо» (ESP32-S3)</h3>
+      <div class="muted">Нова плата або плата з іншою прошивкою. Потрібні ESP32-S3 + мікрофон INMP441 (SCK→GPIO4, WS→GPIO5, SD→GPIO6, L/R→GND) + світлодіод WS2812 (DIN→GPIO7).
+        Після прошивки плата підніме точку доступу «IoT-Voice-…» (пароль <code>iotvoice1</code>) — вибери в ній домашній Wi-Fi, Pi вона знайде сама. Далі оновлення — кнопкою «Оновити» в «Стані» вище.</div>
+      <label class="c"><input type="checkbox" id="flErase" checked> стерти все на платі (рекомендовано)</label>
+      <div class="sub"><b>Плата вставлена в USB Raspberry Pi</b>
+        <div class="row"><button onclick="usbPorts(this)">Знайти порти</button>${usbPortList ? (usbPortList.length ? `<select id="flPort">${usbPortList.map((p) => `<option value="${esc(p.port)}">${esc(p.port)}${p.desc ? " — " + esc(p.desc) : ""}</option>`).join("")}</select><button class="primary" onclick="usbFlash(this,'voice')">Прошити</button>` : `<span class="muted">Плату не знайдено — встав її в USB Pi і натисни ще раз</span>`) : ""}</div></div>
+      <div class="sub"><b>Плата вставлена в USB цього комп'ютера</b>
+        <div class="muted">Chrome або Edge. ${window.isSecureContext && "serial" in navigator ? "" : `<span class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin && admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</span>`}</div>
+        <div><button class="primary" onclick="webFlash(this,'voice')" ${window.isSecureContext && "serial" in navigator ? "" : "disabled"}>Вибрати порт і прошити</button></div></div>
+      <div id="flProg" class="muted"></div>
+      <div class="muted">Свої піни чи кільце світлодіодів — скетч <code>firmware/voice_s3</code> у репозиторії (Arduino IDE).</div></div>
   </div>`;
 }
 async function saveVoice(btn) {
@@ -928,11 +962,14 @@ function flashProgress(text, pct) {
   el.innerHTML = esc(text) + (pct != null ? `<div style="height:8px;background:var(--card2);border-radius:4px;margin-top:6px"><div style="height:8px;width:${pct}%;background:var(--accent);border-radius:4px"></div></div>` : "");
 }
 async function usbPorts(btn) { const r = await act(btn, () => call("usb_ports")); if (r) { usbPortList = r.ports; render(); } }
-async function usbFlash(btn) {
+const FLASH_DONE = (fw, board) => fw === "voice"
+  ? "Готово: голосова прошивка записана. Плата піднімає точку доступу «IoT-Voice-…» (пароль iotvoice1) — підключись до неї з телефона й вибери домашній Wi-Fi."
+  : `Готово: прошивка для ${board} записана. Плата піднімає точку доступу «IoT-…» для налаштування Wi-Fi.`;
+async function usbFlash(btn, fw) {
   const port = $("flPort").value, erase = $("flErase").checked;
-  if (!confirm(`Прошити плату на ${port}?${erase ? " Усе на ній буде стерто." : ""}`)) return;
-  const r = await act(btn, () => call("usb_flash", { port, erase }, 600000));
-  if (r) flashProgress(`Готово: прошивка для ${r.board} записана. Плата піднімає точку доступу «IoT-…» для налаштування Wi-Fi.`, 100);
+  if (!confirm(`Прошити ${fw === "voice" ? "голосову плату" : "плату"} на ${port}?${erase ? " Усе на ній буде стерто." : ""}`)) return;
+  const r = await act(btn, () => call("usb_flash", { port, erase, fw }, 600000));
+  if (r) flashProgress(FLASH_DONE(fw, r.board), 100);
 }
 const CHIP_BOARD = { "ESP32-C3": "esp32c3", "ESP32-S3": "esp32s3", "ESP32-S2": "esp32s2", "ESP32": "esp32", "ESP8266": "esp8266" };
 async function fetchFw(board) {
@@ -945,7 +982,7 @@ async function fetchFw(board) {
   }
   return parts.join("");
 }
-async function webFlash(btn) {
+async function webFlash(btn, fw) {
   const erase = $("flErase").checked;
   let transport;
   btn.disabled = true;
@@ -960,13 +997,17 @@ async function webFlash(btn) {
     let board = CHIP_BOARD[chip];
     if (!board) throw new Error("Непідтримувана плата: " + chip);
     if (board === "esp8266" && (await loader.getFlashSize()) <= 1024) board = "esp01";
-    if (!confirm(`Знайдено ${chip}. Прошити?${erase ? " Усе на платі буде стерто." : ""}`)) return;
+    if (fw === "voice") {
+      if (board !== "esp32s3") throw new Error("Голосова прошивка лише для ESP32-S3, а під'єднано " + chip);
+      board = "voice-esp32s3";
+    }
+    if (!confirm(`Знайдено ${chip}. Прошити${fw === "voice" ? " голосову прошивку" : ""}?${erase ? " Усе на платі буде стерто." : ""}`)) return;
     const bin = await fetchFw(board);
     flashProgress(erase ? "Стираю плату…" : "Прошиваю…", 20);
     await loader.writeFlash({ fileArray: [{ data: bin, address: 0 }], flashSize: "keep", flashMode: "keep", flashFreq: "keep", eraseAll: erase, compress: true,
       reportProgress: (i, w, t) => flashProgress(`Прошиваю… ${Math.round(w / t * 100)}%`, 20 + Math.round(w / t * 80)) });
     await loader.after("hard_reset");
-    flashProgress(`Готово: прошивка для ${board} записана. Плата піднімає точку доступу «IoT-…» для налаштування Wi-Fi.`, 100);
+    flashProgress(FLASH_DONE(fw, board), 100);
   } catch (e) {
     if (e && e.name !== "NotFoundError") flashProgress("Помилка: " + (e.message || e));
   } finally {
