@@ -191,11 +191,14 @@ jobs:
         run: |
           set -e
           echo '#define FW_VERSION "1.0.${{ github.run_number }}"' > firmware/voice_s3/fw_version.h
-          arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc --output-dir build firmware/voice_s3
           mkdir -p fw-voice
-          # повний образ ядро добиває 0xFF до 4 МБ — хвіст не потрібен (стерта флеш і так 0xFF)
-          python3 -c "import sys;d=open(sys.argv[1],'rb').read().rstrip(b'\xff');open(sys.argv[2],'wb').write(d+b'\xff'*(-len(d)%4))" build/voice_s3.ino.merged.bin fw-voice/voice-esp32s3-full.bin
-          cp build/voice_s3.ino.bin fw-voice/voice-esp32s3-ota.bin
+          # один скетч для двох плат (піни — у config.h за типом чипа)
+          for b in esp32s3 esp32c3; do
+            arduino-cli compile --fqbn esp32:esp32:$b:CDCOnBoot=cdc --output-dir build-$b firmware/voice_s3
+            # повний образ ядро добиває 0xFF до 4 МБ — хвіст не потрібен (стерта флеш і так 0xFF)
+            python3 -c "import sys;d=open(sys.argv[1],'rb').read().rstrip(b'\xff');open(sys.argv[2],'wb').write(d+b'\xff'*(-len(d)%4))" build-$b/voice_s3.ino.merged.bin fw-voice/voice-$b-full.bin
+            cp build-$b/voice_s3.ino.bin fw-voice/voice-$b-ota.bin
+          done
           ls -la fw-voice
 
       - uses: actions/upload-artifact@v4
@@ -232,7 +235,7 @@ jobs:
           - **iot-<плата>-full.bin** — прошивка для першого запису по USB з адреси 0x0 (додаток прошиває сам через USB-OTG).
           - **iot-<плата>-ota.bin** — для оновлення по Wi-Fi.
           - Плати: esp32c3, esp32, esp32s3, esp32s2, esp8266 (Wemos D1 mini, NodeMCU), esp01 (ESP-01/01S).
-          - **voice-esp32s3-full.bin / -ota.bin** — плата-«вухо» для голосового керування (ESP32-S3 + INMP441)."
+          - **voice-esp32s3-… / voice-esp32c3-full.bin, -ota.bin** — плата-«вухо» для голосового керування (ESP32-S3 чи ESP32-C3 SuperMini + INMP441)."
           gh release edit latest --draft=false --latest || true
 
   beta:

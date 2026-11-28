@@ -501,9 +501,9 @@ class Admin:
 
     async def fw_file(self, board, part="full"):
         """Прошивка з GitHub, кешується на Pi на годину.
-        board — плата універсальної прошивки (esp32c3…) або «voice-esp32s3» (плата-«вухо»);
+        board — плата універсальної прошивки (esp32c3…) або «voice-esp32s3» / «voice-esp32c3» (плата-«вухо»);
         part — full (з завантажувачем, для USB з адреси 0x0) або ota (лише програма, для оновлення по Wi-Fi)."""
-        if board not in ("esp32c3", "esp32", "esp32s3", "esp32s2", "esp8266", "esp01", "voice-esp32s3"):
+        if board not in ("esp32c3", "esp32", "esp32s3", "esp32s2", "esp8266", "esp01", "voice-esp32s3", "voice-esp32c3"):
             raise ValueError("Невідома плата: %s" % board)
         if part not in ("full", "ota"):
             raise ValueError("Невідомий файл прошивки: %s" % part)
@@ -601,9 +601,9 @@ class Admin:
             if board == "esp8266" and size and int(size.group(1)) <= 1:
                 board = "esp01"
             if msg.get("fw") == "voice":       # плата-«вухо» для голосового керування
-                if board != "esp32s3":
-                    raise IOError("Голосова прошивка лише для ESP32-S3, а під'єднано %s" % m.group(1))
-                board = "voice-esp32s3"
+                if board not in ("esp32s3", "esp32c3"):
+                    raise IOError("Голосова прошивка лише для ESP32-S3 або ESP32-C3, а під'єднано %s" % m.group(1))
+                board = "voice-" + board
             say("Плата %s — завантажую прошивку…" % board)
             path = await self.fw_file(board)
             say("Прошиваю…", 0)
@@ -732,8 +732,9 @@ class Admin:
         sat = self.voice_sats.get(str(msg.get("sat") or ""))
         if not sat or not sat.get("online"):
             raise IOError("Плата не на зв'язку")
-        await self.fw_file("voice-esp32s3", "ota")        # завантажити заздалегідь — щоб помилка була тут, а не на платі
-        self.hub.broadcast({"t": "voice_ota", "sat": sat["id"], "board": "voice-esp32s3"})
+        board = "voice-" + (sat.get("board") if sat.get("board") in ("esp32s3", "esp32c3") else "esp32s3")
+        await self.fw_file(board, "ota")        # завантажити заздалегідь — щоб помилка була тут, а не на платі
+        self.hub.broadcast({"t": "voice_ota", "sat": sat["id"], "board": board})
         return {}
 
     async def on_voice_audio(self, msg):
@@ -803,7 +804,7 @@ class Admin:
             return {}
         if ev.get("kind") == "sat":
             sid = str(ev.get("id") or ev.get("name") or "?")
-            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "online", "at")}
+            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "board", "online", "at")}
         else:
             self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})   # req лише в розсилці
         self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})

@@ -420,6 +420,7 @@ class Session:
                         self.info["ip"] = peer[0]
                         log.info("підключилась плата %s (%s, прошивка %s)", self.name, peer[0], j.get("fw"))
                         await self.svc.hub.event({"kind": "sat", "id": j.get("id"), "name": self.name, "ip": peer[0],
+                                                  "board": j.get("board") or "esp32s3",
                                                   "fw": j.get("fw"), "online": True})
                         self.led_now = None
                         await self.led("idle" if self.svc.hub.connected else "nohub")

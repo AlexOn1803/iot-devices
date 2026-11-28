@@ -1,4 +1,5 @@
-// Голосове «вухо» для хаба IoT: ESP32-S3 SuperMini + мікрофон INMP441 + адресний світлодіод WS2812.
+// Голосове «вухо» для хаба IoT: ESP32-S3 або ESP32-C3 SuperMini + мікрофон INMP441 + адресний світлодіод WS2812.
+// Піни для кожної плати — у config.h (вибираються самі під час збірки).
 // Плата безперервно шле звук на Raspberry Pi (сервіс iot-voice), а Pi розпізнає «Джарвіс, …» і керує пристроями.
 // Світлодіод: синій — слухаю, синій пульсує — виконую, зелений — готово, червоний ×3 — не зрозумів,
 //             короткий жовтий спалах раз на 3 с — немає зв'язку з Pi, фіолетовий «дихає» — налаштування Wi-Fi.
@@ -64,6 +65,9 @@ void ledColor(uint8_t r, uint8_t g, uint8_t b) {
   if (v == last) return;
   last = v;
   if (rmtOk) wsWrite(LED_PIN, r, g, b, LED_COUNT);
+#if LED_PLAIN >= 0
+  digitalWrite(LED_PLAIN, v ? LOW : HIGH);      // звичайний вбудований світлодіод: горить, коли щось показуємо
+#endif
 #if LED_ONBOARD >= 0
   if (rmtOk2) wsWrite(LED_ONBOARD, r, g, b, 1);
 #endif
@@ -205,7 +209,7 @@ void connectPi() {
   if (!pi.connect(ip, port, 3000)) { Serial.printf("Pi %s:%u не відповідає\n", ip.toString().c_str(), port); setLed(L_NOHUB); return; }
   pi.setNoDelay(true);
   Serial.printf("Підключено до Pi %s:%u\n", ip.toString().c_str(), port);
-  sendJson("{\"id\":\"" + devId + "\",\"name\":\"" + devName + "\",\"fw\":\"" FW_VERSION "\",\"rssi\":" + String(WiFi.RSSI()) + "}");
+  sendJson("{\"id\":\"" + devId + "\",\"name\":\"" + devName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_NAME "\",\"rssi\":" + String(WiFi.RSSI()) + "}");
   rxLine = "";
 }
 
@@ -319,7 +323,11 @@ void setup() {
   snprintf(id, sizeof(id), "s3-%02x%02x%02x", (uint8_t)(mac >> 24), (uint8_t)(mac >> 32), (uint8_t)(mac >> 40));
   devId = id;
   loadPrefs();
-  Serial.printf("\nГолосове вухо %s, прошивка %s\n", devId.c_str(), FW_VERSION);
+  Serial.printf("\nГолосове вухо %s (%s), прошивка %s\n", devId.c_str(), BOARD_NAME, FW_VERSION);
+#if LED_PLAIN >= 0
+  pinMode(LED_PLAIN, OUTPUT);
+  digitalWrite(LED_PLAIN, HIGH);
+#endif
 
   rmtOk = rmtInit(LED_PIN, RMT_TX_MODE, RMT_MEM_NUM_BLOCKS_1, 10000000);
 #if LED_ONBOARD >= 0

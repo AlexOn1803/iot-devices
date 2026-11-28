@@ -850,7 +850,7 @@ function micResult(ev) {
   toast((ev.ok ? "✓ " : "✗ ") + (ev.text && ev.text !== "(тиша)" ? "«" + ev.text + "» — " : "") + ev.info);
 }
 
-// ---------------- голосове керування (плата ESP32-S3 з мікрофоном + сервіс iot-voice на Pi)
+// ---------------- голосове керування (плата ESP32-S3 / ESP32-C3 з мікрофоном + сервіс iot-voice на Pi)
 let voice = null, voiceSkew = 0, voiceDraft = null, voiceEdit = new Set(), voiceWakeEdit = false;
 const PENCIL_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 // поле «Кажу»: лише оновити підказку, без перемальовування (інакше клавіатура телефона пише в старе поле)
@@ -928,7 +928,7 @@ function satHtml(s) {
   const btn = s.online && !(o && o.done == null) && voice.latest
     ? `<button class="small ${newer ? "primary" : ""}" onclick="voiceOta('${esc(s.id)}',this)">${newer ? "Оновити до " + esc(voice.latest) : "Перепрошити"}</button>` : "";
   return `<div class="item"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
-    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
+    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
     ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}</div>${btn}</div>`;
 }
 async function voiceOta(id, btn) {
@@ -997,8 +997,8 @@ function voiceView() {
       ${updText != null ? `<pre class="out" id="updOut">${esc(updText)}</pre>` : ""}
       <div class="muted">Або по SSH: <code style="user-select:all;word-break:break-all">curl -fsSL https://raw.githubusercontent.com/AlexOn1803/iot-devices/${branch}/voice/install.sh | sudo bash</code></div></div>
 
-    <div class="card"><h3>Прошити плату-«вухо» (ESP32-S3)</h3>
-      <div class="muted">Нова плата або плата з іншою прошивкою. Потрібні ESP32-S3 + мікрофон INMP441 (SCK→GPIO4, WS→GPIO5, SD→GPIO6, L/R→GND) + світлодіод WS2812 (DIN→GPIO7).
+    <div class="card"><h3>Прошити плату-«вухо» (ESP32-S3 або ESP32-C3)</h3>
+      <div class="muted">Нова плата або плата з іншою прошивкою — тип плати визначиться сам. Потрібні ESP32-S3 чи ESP32-C3 SuperMini + мікрофон INMP441 (SCK→GPIO4, WS→GPIO5, SD→GPIO6, L/R→GND) + світлодіод WS2812 (DIN→GPIO7) — на обох платах ті самі піни.
         Після прошивки плата підніме точку доступу «IoT-Voice-…» (пароль <code>iotvoice1</code>) — вибери в ній домашній Wi-Fi, Pi вона знайде сама.</div>
       <label class="c"><input type="checkbox" id="flErase" checked> стерти все на платі (рекомендовано)</label>
       <div class="sub"><b>Плата вставлена в USB Raspberry Pi</b>
@@ -1127,8 +1127,8 @@ async function webFlash(btn, fw) {
     if (!board) throw new Error("Непідтримувана плата: " + chip);
     if (board === "esp8266" && (await loader.getFlashSize()) <= 1024) board = "esp01";
     if (fw === "voice") {
-      if (board !== "esp32s3") throw new Error("Голосова прошивка лише для ESP32-S3, а під'єднано " + chip);
-      board = "voice-esp32s3";
+      if (board !== "esp32s3" && board !== "esp32c3") throw new Error("Голосова прошивка лише для ESP32-S3 або ESP32-C3, а під'єднано " + chip);
+      board = "voice-" + board;
     }
     if (!confirm(`Знайдено ${chip}. Прошити${fw === "voice" ? " голосову прошивку" : ""}?${erase ? " Усе на платі буде стерто." : ""}`)) return;
     const bin = await fetchFw(board);

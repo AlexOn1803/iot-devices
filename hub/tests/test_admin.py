@@ -218,7 +218,7 @@ async def main():
                 check("голос: перевірка фрази передається сервісу", a.get("ok"))
                 a = await call("voice_ota", sat="nope")
                 check("голос: оновлення плати, якої немає, — зрозуміла помилка", not a.get("ok") and "зв'язку" in a.get("error", ""))
-                a = await call("fw_get", board="voice-esp32s3", part="nope")
+                a = await call("fw_get", board="voice-esp32c3", part="nope")
                 check("голос: невідомий файл прошивки відхилено", not a.get("ok"))
                 a = await call("usb_flash", port="/dev/sda", fw="voice")
                 check("голос: прошивка через USB лише на порт плати", not a.get("ok"))
@@ -289,11 +289,11 @@ async def main():
                         import hashlib
                         fw_dir = os.path.join(ROOT, "hub", "fw")
                         os.makedirs(fw_dir, exist_ok=True)
-                        fw_path = os.path.join(fw_dir, "beta-voice-esp32s3-ota.bin")
+                        fw_path = os.path.join(fw_dir, "beta-voice-esp32c3-ota.bin")
                         blob = b"\xE9" + os.urandom(300 * 1024)
                         open(fw_path, "wb").write(blob)
                         r, w = await asyncio.open_connection("127.0.0.1", 17830)
-                        h = json.dumps({"id": "s3ota", "name": "Спальня", "fw": "1.0.1"}).encode()
+                        h = json.dumps({"id": "s3ota", "name": "Спальня", "fw": "1.0.1", "board": "esp32c3"}).encode()
                         w.write(b"J" + struct.pack("<H", len(h)) + h)
                         await w.drain()
                         a = {}
@@ -313,7 +313,7 @@ async def main():
                                     break
                         except (asyncio.TimeoutError, ValueError):
                             pass
-                        check("голос: плата отримала прошивку цілою (розмір і md5)", got_ok)
+                        check("голос: плата ESP32-C3 отримала свою прошивку цілою (розмір і md5)", got_ok)
                         for j in ({"ota_pct": 50}, {"ota_ok": 1}):
                             b = json.dumps(j).encode()
                             w.write(b"J" + struct.pack("<H", len(b)) + b)
