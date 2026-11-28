@@ -798,14 +798,38 @@ function onVoiceEvent(m) {
   else if (view.tab === "voice") softRender();
 }
 const vtime = (ms) => { const d = new Date(ms - voiceSkew); return d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + (Date.now() - d > 86400000 ? " " + d.toLocaleDateString("uk-UA") : ""); };
-function voiceNames() {
-  const out = [];
-  for (const d of devices) {
-    if (d.kind !== "esp" && d.kind !== "tuya") continue;
-    out.push(d.name);
-    if (d.kind === "esp") for (const c of comps(d.key)) if (OUT_TYPES.includes(c.t)) out.push(c.name);
+// як голосовий сервіс бачить назви (як voice/intents.py): лише українські слова — латиницю й цифри розпізнавач не пише
+const VOICE_FILLER = new Set(["будь", "ласка", "гей", "і", "й", "та", "а", "в", "у", "на", "мені", "зараз", "це"]);
+const speakWords = (t) => String(t || "").toLowerCase().replace(/[’'ʼ`]/g, "").split(/[^\p{L}\p{N}_]+/u)
+  .filter((w) => /^[а-щьюяєіїґ]+$/.test(w) && !VOICE_FILLER.has(w));
+const ACT_TEXT = { auto: "як скажеш", on: "увімкнути", off: "вимкнути", toggle: "перемкнути" };
+function voiceNameRows() {
+  const rows = [];
+  const add = (name, key, what, act) => rows.push({ name, key, what, act, say: speakWords(name).join(" ") });
+  for (const a of ((voice && voice.voice) || {}).aliases || []) {
+    const d = dev(a.key) || {}, c = a.comp >= 0 ? comps(a.key).find((x) => x.i === a.comp) : null;
+    add(a.say, a.key, (d.kind === "esp" ? `плата «${d.name || "?"}»${c ? `, вихід «${c.name}»` : ""}` : `розетка «${d.name || "?"}»`) + " · своя назва", a.act || "auto");
   }
-  return [...new Set(out)];
+  for (const d of devices) {
+    if (d.kind === "tuya") add(d.name, d.key, "розетка");
+    if (d.kind !== "esp") continue;
+    const outs = comps(d.key).filter((c) => OUT_TYPES.includes(c.t));
+    add(d.name, d.key, "плата" + (outs.length ? `, перший вихід «${outs[0].name}»` : ""));
+    for (const c of outs) add(c.name, d.key, `вихід плати «${d.name}»`);
+  }
+  for (const r of rows) r.dup = r.say && r.act !== "on" && r.act !== "off" && r.act !== "toggle" &&
+    rows.some((x) => x !== r && x.say === r.say && x.key !== r.key && !["on", "off", "toggle"].includes(x.act));
+  return rows;
+}
+function voiceNamesHtml() {
+  const rows = voiceNameRows();
+  if (!rows.length) return `<div class="empty">Пристроїв ще немає</div>`;
+  return `<div class="list">${rows.map((r) => `<div class="item"><div class="t">
+    <div>${r.say ? `«${esc(r.say)}»` : `<span style="color:var(--warn)">${esc(r.name)}</span>`}${r.say && r.name.toLowerCase() !== r.say ? ` <span class="muted">(${esc(r.name)})</span>` : ""}</div>
+    <div class="s">${esc(r.what)} · ${r.act && r.act !== "auto" ? "<b>" + ACT_TEXT[r.act] + "</b>" : "дія — як скажеш"}</div>
+    ${!r.say ? `<div class="s" style="color:var(--warn)">голосом не впізнається (латиниця чи цифри) — додай свою назву нижче</div>` : ""}
+    ${r.dup ? `<div class="s" style="color:var(--warn)">така сама назва є в іншого пристрою — Джарвіс перепитає; скажи з назвою плати або додай свою назву</div>` : ""}
+  </div></div>`).join("")}</div>`;
 }
 function voiceStatHtml() {
   const svcOn = voice.svc && voice.svc.at && Date.now() + voiceSkew - voice.svc.at < 150000;
@@ -848,13 +872,16 @@ function voiceView() {
       <div class="muted">«<b>Джарвіс</b>, увімкни світло» — одним реченням, або «Джарвіс» → світлодіод синій → «вимкни бойлер».
         Дії: <b>увімкни / включи</b>, <b>вимкни / виключи</b>, <b>перемкни</b>. Кілька пристроїв: «вимкни бойлер і обігрівач».<br>
         Світлодіод: синій — слухаю, блимає синім — виконую, зелений — готово, червоний ×3 — не зрозумів або не вийшло, рідко блимає жовтим — немає зв'язку з Pi.</div>
-      <div class="muted">Назви, які впізнаю сам: ${voiceNames().map((n) => "«" + esc(n) + "»").join(", ") || "—"}</div></div>
+</div>
 
-    <div class="card"><h3>Свої назви</h3><div class="muted">Як ти називаєш пристрій уголос, напр. «світло» → плата «Кухня», вихід «Реле».</div>
+    <div class="card"><h3>Що можна сказати</h3><div class="muted">Скажи «Джарвіс, увімкни / вимкни / перемкни» + назву зі списку. Так розпізнавач чує назви твоїх пристроїв:</div>
+      ${voiceNamesHtml()}</div>
+
+    <div class="card"><h3>Свої назви</h3><div class="muted">Як ти називаєш пристрій уголос і що з ним робити. «Як скажу» — дію береш зі сказаного («увімкни світло» / «вимкни світло»); або задай дію одразу: «включи бойлер» → увімкнути, «я пішов» → вимкнути.</div>
       <div class="stack">${d.aliases.map((a, i) => `<div class="row"><label class="f">Кажу<input value="${esc(a.say)}" oninput="voiceDraft.aliases[${i}].say=this.value" placeholder="світло"></label>
         <label class="f">Пристрій<select onchange="voiceDraft.aliases[${i}].key=this.value;voiceDraft.aliases[${i}].comp=-1;render()">${devOptions(a.key, (x) => x.kind === "esp" || x.kind === "tuya")}</select></label>
-        ${outSel(a, i)}<button class="small danger" onclick="voiceDraft.aliases.splice(${i},1);render()">✕</button></div>`).join("") || `<div class="empty">Немає</div>`}</div>
-      <div class="row"><button onclick="voiceDraft.aliases.push({say:'',key:'',comp:-1});render()">+ Додати назву</button>
+        ${outSel(a, i)}<label class="f" style="max-width:170px">Дія<select onchange="voiceDraft.aliases[${i}].act=this.value">${[["auto", "як скажу"], ["on", "увімкнути"], ["off", "вимкнути"], ["toggle", "перемкнути"]].map(([v, l]) => `<option value="${v}" ${(a.act || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label><button class="small danger" onclick="voiceDraft.aliases.splice(${i},1);render()">✕</button></div>`).join("") || `<div class="empty">Немає</div>`}</div>
+      <div class="row"><button onclick="voiceDraft.aliases.push({say:'',key:'',comp:-1,act:'auto'});render()">+ Додати назву</button>
         <label class="f" style="max-width:260px">Слово-активатор<input value="${esc(d.wake)}" oninput="voiceDraft.wake=this.value"></label>
         <button class="primary" onclick="saveVoice(this)">Зберегти</button></div></div>
 
@@ -873,15 +900,14 @@ function voiceView() {
 
     <div class="card"><h3>Прошити плату-«вухо» (ESP32-S3)</h3>
       <div class="muted">Нова плата або плата з іншою прошивкою. Потрібні ESP32-S3 + мікрофон INMP441 (SCK→GPIO4, WS→GPIO5, SD→GPIO6, L/R→GND) + світлодіод WS2812 (DIN→GPIO7).
-        Після прошивки плата підніме точку доступу «IoT-Voice-…» (пароль <code>iotvoice1</code>) — вибери в ній домашній Wi-Fi, Pi вона знайде сама. Далі оновлення — кнопкою «Оновити» в «Стані» вище.</div>
+        Після прошивки плата підніме точку доступу «IoT-Voice-…» (пароль <code>iotvoice1</code>) — вибери в ній домашній Wi-Fi, Pi вона знайде сама.</div>
       <label class="c"><input type="checkbox" id="flErase" checked> стерти все на платі (рекомендовано)</label>
       <div class="sub"><b>Плата вставлена в USB Raspberry Pi</b>
         <div class="row"><button onclick="usbPorts(this)">Знайти порти</button>${usbPortList ? (usbPortList.length ? `<select id="flPort">${usbPortList.map((p) => `<option value="${esc(p.port)}">${esc(p.port)}${p.desc ? " — " + esc(p.desc) : ""}</option>`).join("")}</select><button class="primary" onclick="usbFlash(this,'voice')">Прошити</button>` : `<span class="muted">Плату не знайдено — встав її в USB Pi і натисни ще раз</span>`) : ""}</div></div>
       <div class="sub"><b>Плата вставлена в USB цього комп'ютера</b>
-        <div class="muted">Chrome або Edge. ${window.isSecureContext && "serial" in navigator ? "" : `<span class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin && admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</span>`}</div>
+        ${window.isSecureContext && "serial" in navigator ? "" : `<div class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin && admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</div>`}
         <div><button class="primary" onclick="webFlash(this,'voice')" ${window.isSecureContext && "serial" in navigator ? "" : "disabled"}>Вибрати порт і прошити</button></div></div>
-      <div id="flProg" class="muted"></div>
-      <div class="muted">Свої піни чи кільце світлодіодів — скетч <code>firmware/voice_s3</code> у репозиторії (Arduino IDE).</div></div>
+      <div id="flProg" class="muted"></div></div>
   </div>`;
 }
 async function saveVoice(btn) {

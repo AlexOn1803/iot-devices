@@ -203,7 +203,7 @@ async def main():
                                                                                 {"say": "", "key": vkey}]})
                 saved = json.load(open(d + "/config.json"))
                 check("голос: свої назви збережено (порожні відкинуто)",
-                      a.get("ok") and saved["voice"]["aliases"] == [{"say": "світло", "key": vkey, "comp": 0}])
+                      a.get("ok") and saved["voice"]["aliases"] == [{"say": "світло", "key": vkey, "comp": 0, "act": "auto"}])
                 a = await call("voice_test", text="увімкни світло")
                 check("голос: перевірка фрази без сервісу — зрозуміла помилка", not a.get("ok") and "iot-voice" in a.get("error", ""))
                 await call("voice_event", event={"kind": "svc", "stt": "Vosk", "start": True})

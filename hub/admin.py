@@ -752,7 +752,8 @@ class Admin:
                     comp = int(a.get("comp", -1))
                 except (TypeError, ValueError):
                     comp = -1
-                aliases.append({"say": say, "key": key, "comp": comp})
+                act = a.get("act") if a.get("act") in ("on", "off", "toggle") else "auto"
+                aliases.append({"say": say, "key": key, "comp": comp, "act": act})
         wake = [str(w).strip().lower() for w in (v.get("wake") or ["джарвіс"]) if str(w).strip()][:5] or ["джарвіс"]
         self.data["voice"] = {"enabled": v.get("enabled", True) is not False, "aliases": aliases, "wake": wake}
         self.hub.cfg.save()

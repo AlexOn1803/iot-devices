@@ -28,6 +28,14 @@ def words(text: str):
     return [w for w in norm(text).split() if w]
 
 
+SPEAKABLE = re.compile(r"[а-щьюяєіїґ]+")
+
+
+def name_words(text: str):
+    """Слова назви, які можна сказати голосом: лише українські (латиницю й цифри — «WS2812», «ESP32-C3» — розпізнавач не пише)."""
+    return [w for w in words(text) if w not in FILLER and SPEAKABLE.fullmatch(w)]
+
+
 def wmatch(a: str, b: str) -> bool:
     """Чи те саме слово з точністю до відмінка/дрібної помилки розпізнавання (a — з назви, b — почуте)."""
     if a == b:
@@ -65,24 +73,64 @@ def action_of(w: str):
     return "?"
 
 
+ACTS = {"on": True, "off": False, "toggle": None}
+
+
+def same_word(a, b):
+    """Як wmatch, але слова-дії збігаються лише з тією самою дією («включи» ≠ «виключи»)."""
+    da, db = action_of(a), action_of(b)
+    if da != "?" or db != "?":
+        return da == db
+    return wmatch(a, b)
+
+
+def fixed_alias(ws, aliases):
+    """Своя назва з заданою дією («Включи бойлер» → увімкнути бойлер): усі її слова є у фразі.
+    → (дія, ціль) або None. Якщо в фразі сказано іншу дію, ніж у назві, — виконується сказана."""
+    best = None
+    for a in aliases or []:
+        act = a.get("act") or "auto"
+        if act not in ACTS or not a.get("key"):
+            continue
+        phrase = [w for w in words(a.get("say", "")) if w not in FILLER]
+        if not phrase:
+            continue
+        used = []
+        for x in phrase:
+            j = next((j for j, b in enumerate(ws) if j not in used and same_word(x, b)), None)
+            if j is None:
+                break
+            used.append(j)
+        else:
+            spoken = [action_of(w) for j, w in enumerate(ws) if j not in used and action_of(w) != "?"]
+            # «вимкни тепло» при назві «тепло → увімкнути» — слухаємось сказаного
+            val = spoken[0] if spoken else ACTS[act]
+            score = (len(phrase), sum(len(w) for w in phrase))
+            if best is None or score > best[0]:
+                best = (score, val, {"key": a["key"], "comp": int(a.get("comp", -1)), "name": a.get("say")})
+    return best[1:] if best else None
+
+
 def candidates(devices, states, aliases):
     """Список (слова назви, ціль) — ціль: {"key", "comp", "name"}."""
     out = []
     for a in aliases or []:
-        ws = [w for w in words(a.get("say", "")) if w not in FILLER]
+        if (a.get("act") or "auto") != "auto":
+            continue              # назви з дією розбирає fixed_alias
+        ws = [w for w in name_words(a.get("say", "")) if action_of(w) == "?"]
         if ws and a.get("key"):
             out.append((ws, {"key": a["key"], "comp": int(a.get("comp", -1)), "name": a.get("say")}))
     for d in devices or []:
         if d.get("kind") not in ("esp", "tuya"):
             continue
-        dn = [w for w in words(d.get("name", "")) if w not in FILLER]
+        dn = name_words(d.get("name", ""))
         if dn:
             out.append((dn, {"key": d["key"], "comp": -1, "name": d.get("name")}))
         comps = (((states or {}).get(d["key"]) or {}).get("state") or {}).get("comps") or []
         for c in comps:
             if c.get("t") not in OUT_TYPES:
                 continue
-            cn = [w for w in words(c.get("name", "")) if w not in FILLER]
+            cn = name_words(c.get("name", ""))
             if cn:
                 tgt = {"key": d["key"], "comp": int(c.get("i", -1)), "name": "%s · %s" % (d.get("name"), c.get("name"))}
                 out.append((cn, tgt))
@@ -108,6 +156,9 @@ def parse(text, devices=(), states=None, aliases=(), wake=WAKE, need_wake=False)
     if need_wake and not has_wake:
         return {"ok": False, "error": "немає слова-активатора"}
     ws = [w for w in ws if w not in FILLER]
+    fx = fixed_alias(ws, aliases)
+    if fx:
+        return {"ok": True, "on": fx[0], "targets": [fx[1]]}
     act, rest = "?", []
     for i, w in enumerate(ws):
         a = action_of(w)
@@ -119,16 +170,25 @@ def parse(text, devices=(), states=None, aliases=(), wake=WAKE, need_wake=False)
     cands = candidates(devices, states, aliases)
     toks, targets = list(rest), []
     while toks:
-        best = None
+        best, ties = None, []
         for phrase, tgt in cands:
             used = _take(phrase, toks)
             if used is not None:
                 score = (len(phrase), sum(len(w) for w in phrase))
                 if best is None or score > best[0]:
-                    best = (score, used, tgt)
+                    best, ties = (score, used, tgt), [tgt]
+                elif score == best[0] and sorted(used) == sorted(best[1]):   # та сама назва, інший пристрій
+                    ties.append(tgt)
         if best is None:
             break
         _, used, tgt = best
+        # однакова назва в різних пристроїв («Стрічка» на двох платах) — не вгадувати, а перепитати
+        if len({t["key"] for t in ties}) > 1:
+            names = sorted({t["name"] for t in ties})
+            return {"ok": False, "error": "«%s» — таких кілька: %s. Скажи з назвою плати або додай свою назву"
+                    % (" ".join(toks[j] for j in used), ", ".join(names))}
+        if len(ties) > 1:              # плата і її вихід з однаковою назвою — вихід
+            tgt = next((t for t in ties if t["comp"] >= 0), tgt)
         if not any(t["key"] == tgt["key"] and t["comp"] == tgt["comp"] for t in targets):
             targets.append(tgt)
         toks = [w for j, w in enumerate(toks) if j not in used]
