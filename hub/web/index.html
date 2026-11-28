@@ -780,6 +780,16 @@ async function saveSched(btn, del) {
 // ---------------- голосове керування (плата ESP32-S3 з мікрофоном + сервіс iot-voice на Pi)
 let voice = null, voiceSkew = 0, voiceDraft = null, voiceEdit = new Set(), voiceWakeEdit = false;
 const PENCIL_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+// поле «Кажу»: лише оновити підказку, без перемальовування (інакше клавіатура телефона пише в старе поле)
+function voiceSay(id, val) {
+  const list = voiceDraft.aliases, i = list.findIndex((a) => a._id === id);
+  if (i < 0) return;
+  list[i].say = val;
+  voiceEdit.add(id);
+  const w = aliasWarn(list[i], i, list), el = $("vw_" + id), row = $("vr_" + id);
+  if (el) el.innerHTML = w;
+  if (row) row.style.borderColor = w ? "var(--warn)" : "";
+}
 function voiceEditRow(id) { voiceEdit.add(id); render(); }
 function voiceNewRow() { const a = { say: "", key: "", comp: -1, act: "auto", _id: uid() }; voiceDraft.aliases.push(a); voiceEdit.add(a._id); render(); }
 async function loadVoice() {
@@ -889,10 +899,10 @@ function voiceView() {
       <div class="stack">${d.aliases.map((a, i) => { const w = aliasWarn(a, i, d.aliases);
         if (!a._id) a._id = uid();
         if (!voiceEdit.has(a._id) && !w) return `<div style="display:flex;align-items:center;gap:4px;padding:4px 2px;border-bottom:1px solid var(--line)"><div style="font-size:17px;min-width:0;overflow-wrap:anywhere">«${esc(a.say)}»</div><button class="small ghost" title="Редагувати" aria-label="Редагувати" onclick="voiceEditRow('${a._id}')">${PENCIL_SVG}</button></div>`;
-        return `<div class="sub" style="gap:6px${w ? ";border-color:var(--warn)" : ""}"><div class="row"><label class="f">Кажу<input value="${esc(a.say)}" oninput="voiceDraft.aliases[${i}].say=this.value" onchange="render()" placeholder="світло"></label>
+        return `<div class="sub" id="vr_${a._id}" style="gap:6px${w ? ";border-color:var(--warn)" : ""}"><div class="row"><label class="f">Кажу<input value="${esc(a.say)}" oninput="voiceSay('${a._id}',this.value)" placeholder="світло"></label>
         <label class="f">Пристрій<select onchange="voiceDraft.aliases[${i}].key=this.value;voiceDraft.aliases[${i}].comp=-1;render()">${devOptions(a.key, (x) => x.kind === "esp" || x.kind === "tuya")}</select></label>
         ${outSel(a, i)}<label class="f" style="max-width:170px">Дія<select onchange="voiceDraft.aliases[${i}].act=this.value;render()">${[["auto", "як скажу"], ["on", "увімкнути"], ["off", "вимкнути"], ["toggle", "перемкнути"]].map(([v, l]) => `<option value="${v}" ${(a.act || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label><button class="small danger" title="Видалити" onclick="voiceDraft.aliases.splice(${i},1);voiceEdit.add('deleted');render()">✕</button></div>
-        ${w ? `<div class="s" style="color:var(--warn);font-size:13px">${w}</div>` : ""}</div>`; }).join("") || `<div class="empty">Немає</div>`}</div>
+        <div class="s" id="vw_${a._id}" style="color:var(--warn);font-size:13px">${w}</div></div>`; }).join("") || `<div class="empty">Немає</div>`}</div>
       <div class="row" style="align-items:center">${voiceWakeEdit
         ? `<label class="f" style="max-width:260px">Слово-активатор<input value="${esc(d.wake)}" oninput="voiceDraft.wake=this.value"></label>`
         : `<span class="muted">Слово-активатор: «${esc(d.wake)}»</span><button class="small ghost" title="Змінити" aria-label="Змінити слово-активатор" onclick="voiceWakeEdit=true;render()">${PENCIL_SVG}</button>`}</div>
