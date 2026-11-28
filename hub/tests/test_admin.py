@@ -192,6 +192,79 @@ async def main():
                 saved = json.load(open(d + "/config.json"))
                 check("видалена на хабі плата не повертається з телефона",
                       not any(x.get("kind") == "ESP" for x in saved["devices"]) and "phone-esp" in (a.get("removed") or []))
+
+                # ---- голосове керування (сервіс iot-voice)
+                a = await call("esp_add", ip="127.0.0.1:17810", name="Кухня", apiKey=BOARD["key"])
+                vkey = a.get("key")
+                a = await call("voice_get")
+                check("голос: типові налаштування", a.get("ok") and a["voice"]["enabled"] and a["voice"]["wake"] == ["джарвіс"]
+                      and a["log"] == [] and a["sats"] == [])
+                a = await call("voice_set", voice={"enabled": True, "aliases": [{"say": " світло ", "key": vkey, "comp": "0"},
+                                                                                {"say": "", "key": vkey}]})
+                saved = json.load(open(d + "/config.json"))
+                check("голос: свої назви збережено (порожні відкинуто)",
+                      a.get("ok") and saved["voice"]["aliases"] == [{"say": "світло", "key": vkey, "comp": 0}])
+                a = await call("voice_test", text="увімкни світло")
+                check("голос: перевірка фрази без сервісу — зрозуміла помилка", not a.get("ok") and "iot-voice" in a.get("error", ""))
+                await call("voice_event", event={"kind": "svc", "stt": "Vosk", "start": True})
+                await call("voice_event", event={"kind": "sat", "id": "s3", "name": "Вітальня", "ip": "10.0.0.7", "online": True})
+                await call("voice_event", event={"kind": "cmd", "sat": "Вітальня", "text": "увімкни світло", "ok": True, "info": "увімкнено: світло"})
+                a = await call("voice_get")
+                check("голос: сервіс, плата-«вухо» і журнал команд", a["svc"].get("stt") == "Vosk" and a["sats"][0]["name"] == "Вітальня"
+                      and a["sats"][0]["online"] and a["log"][0]["text"] == "увімкни світло")
+                a = await call("voice_test", text="увімкни світло")
+                check("голос: перевірка фрази передається сервісу", a.get("ok"))
+
+                # справжній сервіс iot-voice (потрібні vosk і модель): IOT_VOICE_E2E="<тека моделі>;<wav «Джарвіс, увімкни світло»>"
+                e2e = os.environ.get("IOT_VOICE_E2E")
+                if e2e:
+                    model, wav = e2e.split(";")
+                    BOARD["comps"][0]["on"] = False
+                    vcfg = d + "/voice.json"
+                    json.dump({"port": 17830, "hub": "ws://127.0.0.1:17820/ws", "vosk_model": model}, open(vcfg, "w"))
+                    vproc = subprocess.Popen([sys.executable, os.path.join(ROOT, "voice/iot_voice.py")],
+                                             env=dict(os.environ, IOT_VOICE_CONFIG=vcfg), stderr=subprocess.DEVNULL)
+                    try:
+                        await asyncio.sleep(1)
+                        r = w = None
+                        for _ in range(60):
+                            try:
+                                r, w = await asyncio.open_connection("127.0.0.1", 17830)
+                                break
+                            except OSError:
+                                await asyncio.sleep(0.5)
+                        leds = []
+
+                        async def rd():
+                            while True:
+                                ln = await r.readline()
+                                if not ln:
+                                    return
+                                leds.append(json.loads(ln)["led"])
+                        rt = asyncio.get_event_loop().create_task(rd())
+                        import struct, wave
+                        h = json.dumps({"id": "s3", "name": "Вітальня", "fw": "test"}).encode()
+                        w.write(b"J" + struct.pack("<H", len(h)) + h)
+                        wf = wave.open(wav)
+                        chunks = []
+                        while True:
+                            b = wf.readframes(512)
+                            if not b:
+                                break
+                            chunks.append(b)
+                        chunks += [b"\0" * 1024] * 70
+                        for b in chunks:
+                            w.write(b"A" + struct.pack("<H", len(b)) + b)
+                            await w.drain()
+                            await asyncio.sleep(0.008)
+                        got = await wait_for(lambda: BOARD["comps"][0]["on"], 20)
+                        await asyncio.sleep(1)
+                        check("голос: «Джарвіс, увімкни світло» увімкнуло реле плати через хаб", got)
+                        check("голос: світлодіод синій → виконую → зелений", "listen" in leds and leds[-1] == "ok")
+                        rt.cancel()
+                        w.close()
+                    finally:
+                        vproc.terminate()
     finally:
         hub.terminate()
     print("\nALL OK" if ok else "\nFAILED")

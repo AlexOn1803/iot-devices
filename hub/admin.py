@@ -5,6 +5,7 @@
 Секрети (local key розеток, ключі плат, пароль SmartESS) ніколи не надсилаються назад у панель.
 """
 import asyncio
+import collections
 import hashlib
 import json
 import logging
@@ -79,6 +80,9 @@ class Admin:
         self.hub = hub
         self.cloud_cache = {}        # id -> пристрій з хмари Tuya (разом із local key — лишається на Pi)
         self.ota_busy = set()
+        self.voice_log = collections.deque(maxlen=30)   # останні голосові команди (лише в пам'яті)
+        self.voice_sats = {}                             # плати-«вуха»: id -> {name, ip, online, at}
+        self.voice_svc = {}                              # сервіс iot-voice: {"at", "stt"} (шле раз на хвилину)
 
     @property
     def data(self):
@@ -673,3 +677,65 @@ class Admin:
 
     async def on_console_info(self, msg):
         return {"rootAllowed": self._root_allowed(), "user": os.environ.get("USER") or "iothub"}
+
+    # ------------------------------------------------------------ голосове керування (сервіс iot-voice)
+    def voice_cfg(self):
+        v = self.data.get("voice")
+        if not isinstance(v, dict):
+            v = {}
+        return {"enabled": v.get("enabled", True) is not False,
+                "aliases": [a for a in v.get("aliases", []) if isinstance(a, dict)],
+                "wake": v.get("wake") or ["джарвіс"]}
+
+    def voice_msg(self):
+        return {"voice": self.voice_cfg(), "log": list(self.voice_log), "sats": list(self.voice_sats.values()),
+                "svc": self.voice_svc, "now": int(time.time() * 1000)}
+
+    async def on_voice_get(self, msg):
+        return self.voice_msg()
+
+    async def on_voice_set(self, msg):
+        v = msg.get("voice") or {}
+        aliases = []
+        for a in v.get("aliases") or []:
+            say = str(a.get("say") or "").strip()[:60]
+            key = str(a.get("key") or "")
+            if say and key:
+                try:
+                    comp = int(a.get("comp", -1))
+                except (TypeError, ValueError):
+                    comp = -1
+                aliases.append({"say": say, "key": key, "comp": comp})
+        wake = [str(w).strip().lower() for w in (v.get("wake") or ["джарвіс"]) if str(w).strip()][:5] or ["джарвіс"]
+        self.data["voice"] = {"enabled": v.get("enabled", True) is not False, "aliases": aliases, "wake": wake}
+        self.hub.cfg.save()
+        self.hub.broadcast({"t": "voice", "voice": self.voice_cfg()})
+        return self.voice_msg()
+
+    async def on_voice_event(self, msg):
+        """Від сервісу iot-voice: розпізнана команда або плата-«вухо» на зв'язку/відключилась."""
+        ev = dict(msg.get("event") or {})
+        ev["at"] = int(time.time() * 1000)
+        if ev.get("kind") == "svc":
+            self.voice_svc = {"at": ev["at"], "stt": ev.get("stt"), "version": ev.get("version")}
+            if ev.get("start"):
+                self.voice_sats = {}       # сервіс перезапустився — плати підключаться заново
+            self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values()), "svc": self.voice_svc})
+            return {}
+        if ev.get("kind") == "sat":
+            sid = str(ev.get("id") or ev.get("name") or "?")
+            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "online", "at")}
+        else:
+            self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})
+        self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})
+        return {}
+
+    async def on_voice_test(self, msg):
+        """Перевірити фразу з панелі: сервіс iot-voice виконає її так, ніби її сказали."""
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            raise ValueError("Напиши фразу, напр. «увімкни світло»")
+        if time.time() * 1000 - (self.voice_svc.get("at") or 0) > 150_000:
+            raise IOError("Голосовий сервіс iot-voice не на зв'язку (встанови його на Pi: voice/install.sh)")
+        self.hub.broadcast({"t": "voice_test", "text": text})
+        return {}

@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Голосовий сервіс для хаба IoT на Raspberry Pi (офлайн).
+
+Плати-«вуха» (ESP32-S3 + I2S-мікрофон) підключаються по TCP (порт 8381) і безперервно шлють звук 16 кГц.
+Тут Vosk (українська модель) слухає слово «Джарвіс» і розпізнає команду; за потреби — Whisper як запасний.
+Команду виконує хаб (WebSocket ws://127.0.0.1:8380/ws, як панель на екрані Pi), а плата отримує
+сигнал для світлодіода: listen (синій) → busy → ok (зелений) / err (червоний ×3) / idle.
+
+Протокол плати → Pi: кадри [тип 1 байт][довжина 2 байти LE][дані]; 'A' — PCM16 mono 16 кГц, 'J' — JSON
+(перший кадр — {"id","name","fw"}; далі можливо {"ptt":1} — натиснули кнопку «слухай»).
+Pi → плата: рядки JSON із \n, напр. {"led":"listen"}.
+"""
+import asyncio
+import collections
+import json
+import logging
+import os
+import struct
+import sys
+import time
+
+import aiohttp
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import intents  # noqa: E402
+
+log = logging.getLogger("iot-voice")
+CONFIG_PATH = os.environ.get("IOT_VOICE_CONFIG", "/etc/iot-hub/voice.json")
+RATE = 16000
+VERSION = "1.0"
+
+DEFAULTS = {
+    "port": 8381,
+    "hub": "ws://127.0.0.1:8380/ws",
+    "vosk_model": "/opt/iot-voice/models/vosk-model-small-uk-v3-small",
+    "listen_sec": 6,          # скільки чекати команду після самого «Джарвіс»
+    "whisper": "",            # "", "base", "small" — Whisper як запасний, коли Vosk почув щось незрозуміле
+    "gate": True,             # не ганяти Vosk по тиші (економить процесор Pi)
+}
+
+
+def load_config(path=CONFIG_PATH):
+    cfg = dict(DEFAULTS)
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log.warning("%s: %s", path, e)
+    return cfg
+
+
+# ------------------------------------------------------------------ зв'язок з хабом
+class HubLink:
+    def __init__(self, url):
+        self.url = url
+        self.devices, self.states = [], {}
+        self.voice = {"enabled": True, "aliases": []}
+        self.ws = None
+        self.n = 0
+        self.wait = {}
+        self.on_test = None     # callback(text) — перевірка фрази з панелі
+        self.stt = "vosk"
+        self.started = True
+
+    @property
+    def connected(self):
+        return self.ws is not None and not self.ws.closed
+
+    async def run(self):
+        delay = 2
+        while True:
+            try:
+                async with aiohttp.ClientSession() as s:
+                    async with s.ws_connect(self.url, heartbeat=20, timeout=10) as ws:
+                        self.ws = ws
+                        delay = 2
+                        log.info("хаб на зв'язку")
+                        await self.send({"t": "voice_get"}, wait=False)
+                        await self.heartbeat()
+                        async for m in ws:
+                            if m.type == aiohttp.WSMsgType.TEXT and m.data != "pong":
+                                try:
+                                    self.on_msg(json.loads(m.data))
+                                except Exception as e:
+                                    log.warning("повідомлення хаба: %s", e)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.info("хаб недоступний: %s", e)
+            self.ws = None
+            for f in self.wait.values():
+                if not f.done():
+                    f.set_exception(IOError("зв'язок з хабом обірвався"))
+            self.wait.clear()
+            await asyncio.sleep(delay)
+            delay = min(30, delay * 2)
+
+    def on_msg(self, m):
+        t = m.get("t")
+        if t == "hello":
+            self.devices = m.get("devices") or []
+        elif t == "snapshot":
+            self.states = m.get("states") or {}
+        elif t == "state":
+            self.states[m.get("key")] = m.get("state")
+        elif t == "voice":
+            self.voice = m.get("voice") or self.voice
+        elif t == "voice_test" and self.on_test:
+            asyncio.get_event_loop().create_task(self.on_test(m.get("text", "")))
+        elif t == "ack":
+            if isinstance(m.get("voice"), dict):
+                self.voice = m["voice"]
+            f = self.wait.pop(m.get("id"), None)
+            if f and not f.done():
+                f.set_result(m)
+
+    async def send(self, msg, wait=True, timeout=8):
+        if not self.connected:
+            raise IOError("немає зв'язку з хабом")
+        self.n += 1
+        msg = dict(msg, id="v%d" % self.n)
+        fut = None
+        if wait:
+            fut = asyncio.get_event_loop().create_future()
+            self.wait[msg["id"]] = fut
+        await self.ws.send_str(json.dumps(msg, ensure_ascii=False))
+        if fut:
+            try:
+                return await asyncio.wait_for(fut, timeout)
+            finally:
+                self.wait.pop(msg["id"], None)
+
+    async def heartbeat(self):
+        """Хаб показує в панелі, що сервіс на зв'язку."""
+        await self.event({"kind": "svc", "stt": self.stt, "version": VERSION, "start": self.started})
+        self.started = False
+
+    async def beat_loop(self):
+        while True:
+            await asyncio.sleep(60)
+            if self.connected:
+                await self.heartbeat()
+
+    async def event(self, ev):
+        try:
+            await self.send({"t": "voice_event", "event": ev}, wait=False)
+        except Exception:
+            pass
+
+    async def execute(self, res):
+        """Виконати розібрану команду; → (ok, текст)."""
+        errs, done = [], []
+        for tgt in res["targets"]:
+            if (self.states.get(tgt["key"]) or {}).get("online") is False:
+                errs.append("%s: не на зв'язку" % tgt["name"])      # хаб прийняв би команду, але вона нікуди не дійде
+                continue
+            try:
+                a = await self.send({"t": "switch", "key": tgt["key"], "on": res["on"], "comp": tgt.get("comp", -1)})
+                if a.get("ok"):
+                    done.append(tgt["name"])
+                else:
+                    errs.append("%s: %s" % (tgt["name"], a.get("error") or "помилка"))
+            except Exception as e:
+                errs.append("%s: %s" % (tgt["name"], e))
+        verb = {True: "увімкнено", False: "вимкнено", None: "перемкнено"}[res["on"]]
+        if errs:
+            return False, "; ".join(errs)
+        return True, verb + ": " + ", ".join(done)
+
+
+# ------------------------------------------------------------------ розпізнавання
+class Engines:
+    def __init__(self, cfg):
+        from vosk import Model, SetLogLevel
+        SetLogLevel(-1)
+        t0 = time.time()
+        self.model = Model(cfg["vosk_model"])
+        log.info("Vosk: модель за %.1f с", time.time() - t0)
+        self.whisper = None
+        self.whisper_name = cfg.get("whisper") or ""
+
+    def recognizer(self):
+        from vosk import KaldiRecognizer
+        r = KaldiRecognizer(self.model, RATE)
+        r.SetWords(True)
+        return r
+
+    def whisper_text(self, pcm: bytes) -> str:
+        if not self.whisper_name:
+            return ""
+        if self.whisper is None:
+            from faster_whisper import WhisperModel
+            self.whisper = WhisperModel(self.whisper_name, device="cpu", compute_type="int8", cpu_threads=4)
+        a = np.frombuffer(pcm, np.int16).astype(np.float32) / 32768
+        segs, _ = self.whisper.transcribe(a, language="uk", beam_size=1, vad_filter=False,
+                                          condition_on_previous_text=False)
+        return " ".join(s.text for s in segs).strip()
+
+
+class Session:
+    """Одна плата-«вухо»."""
+    IDLE, HEARD, AWAIT, BUSY = "idle", "heard", "await", "busy"
+
+    def __init__(self, svc, reader, writer):
+        self.svc, self.reader, self.writer = svc, reader, writer
+        self.info = {}
+        self.rec = svc.engines.recognizer()
+        self.state = self.IDLE
+        self.deadline = 0
+        self.fed = 0                                  # скільки семплів віддано Vosk
+        self.ring = collections.deque()               # (початок у семплах, bytes) — останні ~20 с поданого звуку
+        self.ring_len = 0
+        self.pre = collections.deque(maxlen=12)       # ~0.4 с до початку мовлення (коли пропускаємо тишу)
+        self.noise = 300.0
+        self.quiet = 0
+        self.led_now = None
+
+    @property
+    def name(self):
+        return self.info.get("name") or self.info.get("id") or "плата"
+
+    async def led(self, mode, **extra):
+        if mode == self.led_now and not extra:
+            return
+        self.led_now = mode
+        try:
+            self.writer.write((json.dumps(dict({"led": mode}, **extra), ensure_ascii=False) + "\n").encode())
+            await self.writer.drain()
+        except Exception:
+            pass
+
+    # ---- звук
+    def keep(self, pcm):
+        self.ring.append((self.fed, pcm))
+        self.ring_len += len(pcm) // 2
+        self.fed += len(pcm) // 2
+        while self.ring_len > RATE * 20:
+            s, b = self.ring.popleft()
+            self.ring_len -= len(b) // 2
+
+    def slice(self, t0, t1):
+        a, b = int(t0 * RATE), int(t1 * RATE)
+        out = bytearray()
+        for s, pcm in self.ring:
+            e = s + len(pcm) // 2
+            if e <= a or s >= b:
+                continue
+            out += pcm[max(0, a - s) * 2:(min(e, b) - s) * 2]
+        return bytes(out)
+
+    def loud(self, pcm):
+        """Простий детектор мовлення: гучність вища за рівень шуму."""
+        x = np.frombuffer(pcm, np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+        if rms < self.noise * 2:
+            self.noise = 0.98 * self.noise + 0.02 * max(rms, 50.0)
+        return rms > self.noise * 2.5 + 80
+
+    async def audio(self, pcm):
+        if self.svc.cfg.get("gate", True) and self.state == self.IDLE:
+            if self.loud(pcm):
+                self.quiet = 0
+            else:
+                self.quiet += len(pcm) // 2
+            # ~1.5 с тиші — Vosk уже закінчив фразу; далі тишу пропускаємо, тримаючи коротку передісторію
+            if self.quiet > RATE * 1.5:
+                self.pre.append(pcm)
+                return
+            while self.pre:
+                await self.feed(self.pre.popleft())
+        await self.feed(pcm)
+
+    async def feed(self, pcm):
+        self.keep(pcm)
+        if self.rec.AcceptWaveform(pcm):
+            await self.on_final(json.loads(self.rec.Result()))
+        else:
+            p = json.loads(self.rec.PartialResult()).get("partial", "")
+            if self.state == self.IDLE and p:
+                has, _ = intents.split_wake(p, self.wake())
+                if has:
+                    self.state = self.HEARD
+                    await self.led("listen")
+        if self.state == self.AWAIT and time.time() > self.deadline:
+            self.state = self.IDLE
+            await self.led("idle")
+            await self.svc.hub.event({"kind": "cmd", "sat": self.name, "text": "(тиша)", "ok": False, "info": "команду не почув"})
+
+    def wake(self):
+        return tuple(self.svc.hub.voice.get("wake") or intents.WAKE)
+
+    async def on_final(self, j):
+        text = j.get("text", "")
+        ws = j.get("result") or []
+        if self.state in (self.IDLE, self.HEARD):
+            idx = next((i for i, w in enumerate(ws) if intents.is_wake(intents.norm(w["word"]), self.wake())), None)
+            if idx is None:
+                if self.state == self.HEARD:      # здалося
+                    self.state = self.IDLE
+                    await self.led("idle")
+                return
+            rest = [w for w in ws[idx + 1:] if intents.norm(w["word"]) not in intents.FILLER]
+            if not rest:                       # сказали лише «Джарвіс» — чекаємо команду
+                self.state = self.AWAIT
+                self.deadline = time.time() + float(self.svc.cfg.get("listen_sec", 6))
+                await self.led("listen")
+                return
+            t0, t1 = ws[idx]["end"], ws[-1]["end"] + 0.3
+            await self.command(" ".join(w["word"] for w in ws[idx + 1:]), (t0, t1))
+        elif self.state == self.AWAIT:
+            if not text.strip():
+                return
+            has, rest = intents.split_wake(text, self.wake())
+            t0 = ws[0]["start"] - 0.2 if ws else 0
+            t1 = (ws[-1]["end"] + 0.3) if ws else 0
+            await self.command(" ".join(rest), (max(0, t0), t1))
+
+    async def command(self, text, span):
+        self.state = self.BUSY
+        await self.led("busy")
+        hub = self.svc.hub
+        v = hub.voice or {}
+        res = intents.parse(text, hub.devices, hub.states, v.get("aliases") or [])
+        heard = text
+        if not res["ok"] and self.svc.engines.whisper_name:
+            pcm = self.slice(*span)
+            try:
+                wt = await asyncio.get_event_loop().run_in_executor(self.svc.pool, self.svc.engines.whisper_text, pcm)
+            except Exception as e:
+                wt = ""
+                log.warning("whisper: %s", e)
+            if wt:
+                r2 = intents.parse(wt, hub.devices, hub.states, v.get("aliases") or [])
+                heard = "%s  (Whisper: %s)" % (text, wt)
+                if r2["ok"]:
+                    res = r2
+        await self.finish(heard, res)
+
+    async def finish(self, heard, res):
+        hub = self.svc.hub
+        if res["ok"]:
+            if (hub.voice or {}).get("enabled", True) is False:
+                ok, info = False, "голосове керування вимкнено в панелі"
+            else:
+                ok, info = await hub.execute(res)
+        else:
+            ok, info = False, res["error"]
+        log.info("[%s] «%s» → %s %s", self.name, heard, "OK" if ok else "ПОМИЛКА", info)
+        await self.led("ok" if ok else "err", text=info[:120])
+        self.led_now = None
+        await hub.event({"kind": "cmd", "sat": self.name, "text": heard, "ok": ok, "info": info})
+        self.state = self.IDLE
+
+    async def ptt(self):
+        """Кнопка на платі: слухати команду без слова «Джарвіс»."""
+        if self.state in (self.IDLE, self.HEARD):
+            self.state = self.AWAIT
+            self.deadline = time.time() + float(self.svc.cfg.get("listen_sec", 6))
+            self.quiet = 0
+            await self.led("listen")
+
+    async def run(self):
+        peer = self.writer.get_extra_info("peername") or ("?",)
+        try:
+            while True:
+                hdr = await asyncio.wait_for(self.reader.readexactly(3), 15)
+                kind, n = hdr[0:1], struct.unpack("<H", hdr[1:3])[0]
+                data = await self.reader.readexactly(n) if n else b""
+                if kind == b"A":
+                    await self.audio(data)
+                elif kind == b"J":
+                    j = json.loads(data.decode("utf-8", "replace"))
+                    if "id" in j:
+                        self.info = j
+                        self.info["ip"] = peer[0]
+                        log.info("підключилась плата %s (%s, прошивка %s)", self.name, peer[0], j.get("fw"))
+                        await self.svc.hub.event({"kind": "sat", "id": j.get("id"), "name": self.name, "ip": peer[0],
+                                                  "fw": j.get("fw"), "online": True})
+                        self.led_now = None
+                        await self.led("idle" if self.svc.hub.connected else "nohub")
+                    if j.get("ptt"):
+                        await self.ptt()
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError):
+            pass
+        except Exception as e:
+            log.warning("плата %s: %s", self.name, e)
+        finally:
+            log.info("плата %s відключилась", self.name)
+            await self.svc.hub.event({"kind": "sat", "id": self.info.get("id"), "name": self.name, "ip": peer[0], "online": False})
+            self.writer.close()
+
+
+class Service:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.hub = HubLink(cfg["hub"])
+        self.hub.on_test = self.test_phrase
+        self.engines = Engines(cfg)
+        self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(1)
+        self.sessions = set()
+
+    async def test_phrase(self, text):
+        """Фраза з панелі («Перевірити»): виконати, як ніби її сказали після «Джарвіс»."""
+        _, rest = intents.split_wake(text, tuple(self.hub.voice.get("wake") or intents.WAKE))
+        res = intents.parse(" ".join(rest), self.hub.devices, self.hub.states, self.hub.voice.get("aliases") or [])
+        if res["ok"]:
+            ok, info = await self.hub.execute(res)
+        else:
+            ok, info = False, res["error"]
+        for s in list(self.sessions):
+            await s.led("ok" if ok else "err", text=info[:120])
+            s.led_now = None
+        await self.hub.event({"kind": "cmd", "sat": "панель", "text": text, "ok": ok, "info": info})
+
+    async def client(self, reader, writer):
+        s = Session(self, reader, writer)
+        self.sessions.add(s)
+        try:
+            await s.run()
+        finally:
+            self.sessions.discard(s)
+
+    async def watch_hub(self):
+        """Плата показує, коли хаб недоступний (команди тоді не виконаються)."""
+        was = None
+        while True:
+            now = self.hub.connected
+            if now != was:
+                for s in list(self.sessions):
+                    if s.state == Session.IDLE:
+                        await s.led("idle" if now else "nohub")
+                was = now
+            await asyncio.sleep(1)
+
+    async def main(self):
+        loop = asyncio.get_event_loop()
+        loop.create_task(self.hub.run())
+        loop.create_task(self.watch_hub())
+        loop.create_task(self.hub.beat_loop())
+        server = await asyncio.start_server(self.client, "0.0.0.0", int(self.cfg["port"]))
+        log.info("голосовий сервіс слухає :%d", self.cfg["port"])
+        async with server:
+            await server.serve_forever()
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    cfg = load_config()
+    asyncio.run(Service(cfg).main())
+
+
+if __name__ == "__main__":
+    main()

@@ -90,6 +90,8 @@ jobs:
           timeout 120 python3 hub/tests/test_hub.py
           timeout 180 python3 hub/tests/test_server.py
           timeout 120 python3 hub/tests/test_admin.py
+          python3 voice/tests/test_intents.py
+          bash -n voice/install.sh
           bash -n hub/install.sh
 
   firmware:

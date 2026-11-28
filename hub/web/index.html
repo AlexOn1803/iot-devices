@@ -149,6 +149,8 @@ function connect() {
     }
     else if (m.t === "notify") toast(`${m.title}: ${m.text}`);
     else if (m.t === "flash") flashProgress(m.text, m.pct);
+    else if (m.t === "voice") { if (voice && !voice.error) { voice.voice = m.voice; if (view.tab === "voice") softRender(); } }
+    else if (m.t === "voice_event") onVoiceEvent(m);
     else if (m.t === "hub") {   // поза домом, через ретранслятор: чи на зв'язку сама Pi
       setConn(m.online, m.online ? null : "Raspberry Pi не на зв'язку");
       if (m.online) { ws.send(JSON.stringify({ t: "get" })); setTimeout(pollHubTemp, 500); }
@@ -158,11 +160,12 @@ function connect() {
 function setConn(ok, text) { $("conn").className = ok ? "dot ok" : "dot"; $("connText").textContent = text || (ok ? "хаб на зв'язку" : "немає зв'язку"); }
 setInterval(() => { if (ws && ws.readyState === 1) ws.send("ping"); }, 25000);
 // температура Raspberry Pi в шапці (як vcgencmd measure_temp)
+const THERMO_SVG = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="vertical-align:-2px" aria-hidden="true"><path d="M14 14.76V4a2 2 0 0 0-4 0v10.76a4 4 0 1 0 4 0z"/><path d="M12 9v7"/></svg>`;
 function showHubTemp(t) {
   const el = $("hubTemp");
   if (t == null) { el.style.display = "none"; return; }
   el.style.display = "";
-  el.textContent = "🌡 " + Number(t).toFixed(1) + " °C";
+  el.innerHTML = THERMO_SVG + " " + Number(t).toFixed(1) + " °C";
   el.style.color = t >= 75 ? "var(--err, #f66)" : t >= 65 ? "var(--warn)" : "";
 }
 async function pollHubTemp() {
@@ -278,7 +281,7 @@ function valueOf(key, metric) {
 const fmtVal = (v, unit) => v == null ? "немає даних" : typeof v === "boolean" ? (v ? "так" : "ні") : fmt(v, unit, 2);
 
 // ------------------------------------------------------------------ розмітка
-const TABS = [["dev", "Пристрої"], ["rules", "Правила"], ["auto", "Термостати й розклади"], ["set", "Налаштування"]];
+const TABS = [["dev", "Пристрої"], ["rules", "Правила"], ["auto", "Термостати й розклади"], ["voice", "Голос"], ["set", "Налаштування"]];
 function go(tab, extra = {}) { view = Object.assign({ tab }, extra); espCfg = null; espInfo = null; if (!extra.keepDraft) draft = null; render(); window.scrollTo(0, 0); }
 function render() {
   $("tabs").innerHTML = TABS.map(([k, l]) => `<button class="${view.tab === k ? "sel" : ""}" onclick="go('${k}')">${l}</button>`).join("");
@@ -286,6 +289,7 @@ function render() {
   if (view.tab === "dev") v.innerHTML = view.key ? deviceView(view.key) : gridView();
   else if (view.tab === "rules") v.innerHTML = view.rule ? ruleEditor() : rulesView();
   else if (view.tab === "auto") v.innerHTML = autoView();
+  else if (view.tab === "voice") v.innerHTML = voiceView();
   else v.innerHTML = settingsView();
   if (view.tab === "dev" && !view.key) realDevices().forEach((d) => renderCard(d.key));
 }
@@ -773,6 +777,91 @@ async function saveSched(btn, del) {
 }
 
 // ------------------------------------------------------------------ налаштування
+// ---------------- голосове керування (плата ESP32-S3 з мікрофоном + сервіс iot-voice на Pi)
+let voice = null, voiceSkew = 0, voiceDraft = null;
+async function loadVoice() {
+  if (loadVoice.busy) return;
+  loadVoice.busy = true;
+  try { voice = await call("voice_get"); voiceSkew = (voice.now || Date.now()) - Date.now(); voiceDraft = null; }
+  catch (e) { voice = { error: e.message }; }
+  finally { loadVoice.busy = false; }
+  softRender();
+}
+function onVoiceEvent(m) {
+  if (!voice || voice.error) return;
+  const ev = m.event || {};
+  if (m.sats) voice.sats = m.sats;
+  if (m.svc) voice.svc = m.svc;
+  if (ev.kind === "cmd") { voice.log = [ev].concat(voice.log || []).slice(0, 30); if (ev.sat === "панель") toast((ev.ok ? "✓ " : "✗ ") + ev.info); }
+  // лише стан і журнал — щоб не стерти те, що людина саме вводить
+  if (view.tab === "voice" && $("vLog") && $("vStat")) { $("vLog").innerHTML = voiceLogHtml(); $("vStat").innerHTML = voiceStatHtml(); }
+  else if (view.tab === "voice") softRender();
+}
+const vtime = (ms) => { const d = new Date(ms - voiceSkew); return d.toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }) + (Date.now() - d > 86400000 ? " " + d.toLocaleDateString("uk-UA") : ""); };
+function voiceNames() {
+  const out = [];
+  for (const d of devices) {
+    if (d.kind !== "esp" && d.kind !== "tuya") continue;
+    out.push(d.name);
+    if (d.kind === "esp") for (const c of comps(d.key)) if (OUT_TYPES.includes(c.t)) out.push(c.name);
+  }
+  return [...new Set(out)];
+}
+function voiceStatHtml() {
+  const svcOn = voice.svc && voice.svc.at && Date.now() + voiceSkew - voice.svc.at < 150000;
+  return `<div class="status ${svcOn ? "acc" : "bad"}">${svcOn ? `Голосовий сервіс на Pi працює · ${esc(voice.svc.stt || "Vosk")}` : "Голосовий сервіс iot-voice не на зв'язку — встанови його на Pi (картка внизу)"}</div>
+      <div class="list">${(voice.sats || []).map((s) => `<div class="item"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div><div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}</div></div></div>`).join("") || `<div class="empty">Плат-«вух» ще не було на зв'язку</div>`}</div>`;
+}
+function voiceLogHtml() {
+  return (voice.log || []).map((e) => `<div class="item"><div class="t"><div>${e.ok ? "✓" : "✗"} «${esc(e.text)}»</div><div class="s ${e.ok ? "acc" : ""}">${esc(e.info || "")} · ${esc(e.sat || "")} · ${vtime(e.at)}</div></div></div>`).join("") || `<div class="empty">Ще нічого не казали</div>`;
+}
+function voiceView() {
+  if (!voice) { setTimeout(loadVoice, 0); return `<div class="page"><div class="muted">Завантаження…</div></div>`; }
+  if (voice.error) return `<div class="page"><div class="card"><div class="status bad">${esc(voice.error)}</div><div><button onclick="voice=null;render()">Ще раз</button></div></div></div>`;
+  const v = voice.voice || {};
+  const d = voiceDraft || (voiceDraft = JSON.parse(JSON.stringify({ aliases: v.aliases || [], wake: (v.wake || ["джарвіс"]).join(", "), enabled: v.enabled !== false })));
+  const outSel = (a, i) => (dev(a.key) || {}).kind === "esp" ? `<label class="f" style="max-width:200px">Вихід<select onchange="voiceDraft.aliases[${i}].comp=Number(this.value)"><option value="-1">перший вихід</option>${comps(a.key).filter((c) => OUT_TYPES.includes(c.t)).map((c) => `<option value="${c.i}" ${a.comp === c.i ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : "";
+  const branch = (admin && admin.hub && admin.hub.channel) === "main" ? "main" : "dev";
+  return `<div class="page stack">
+    <div class="card"><h3>Стан</h3><div id="vStat" class="stack">${voiceStatHtml()}</div>
+      <label class="c"><input type="checkbox" ${d.enabled ? "checked" : ""} onchange="voiceDraft.enabled=this.checked;saveVoice(null)"> виконувати голосові команди</label></div>
+
+    <div class="card"><h3>Як говорити</h3>
+      <div class="muted">«<b>Джарвіс</b>, увімкни світло» — одним реченням, або «Джарвіс» → світлодіод синій → «вимкни бойлер».
+        Дії: <b>увімкни / включи</b>, <b>вимкни / виключи</b>, <b>перемкни</b>. Кілька пристроїв: «вимкни бойлер і обігрівач».<br>
+        Світлодіод: синій — слухаю, блимає синім — виконую, зелений — готово, червоний ×3 — не зрозумів або не вийшло, рідко блимає жовтим — немає зв'язку з Pi.</div>
+      <div class="muted">Назви, які впізнаю сам: ${voiceNames().map((n) => "«" + esc(n) + "»").join(", ") || "—"}</div></div>
+
+    <div class="card"><h3>Свої назви</h3><div class="muted">Як ти називаєш пристрій уголос, напр. «світло» → плата «Кухня», вихід «Реле».</div>
+      <div class="stack">${d.aliases.map((a, i) => `<div class="row"><label class="f">Кажу<input value="${esc(a.say)}" oninput="voiceDraft.aliases[${i}].say=this.value" placeholder="світло"></label>
+        <label class="f">Пристрій<select onchange="voiceDraft.aliases[${i}].key=this.value;voiceDraft.aliases[${i}].comp=-1;render()">${devOptions(a.key, (x) => x.kind === "esp" || x.kind === "tuya")}</select></label>
+        ${outSel(a, i)}<button class="small danger" onclick="voiceDraft.aliases.splice(${i},1);render()">✕</button></div>`).join("") || `<div class="empty">Немає</div>`}</div>
+      <div class="row"><button onclick="voiceDraft.aliases.push({say:'',key:'',comp:-1});render()">+ Додати назву</button>
+        <label class="f" style="max-width:260px">Слово-активатор<input value="${esc(d.wake)}" oninput="voiceDraft.wake=this.value"></label>
+        <button class="primary" onclick="saveVoice(this)">Зберегти</button></div></div>
+
+    <div class="card"><h3>Перевірити фразу</h3><div class="muted">Без мікрофона: хаб виконає її так, ніби ти сказав «Джарвіс, …». Пристрої справді вмикаються!</div>
+      <div class="row"><label class="f"><input id="vTest" placeholder="увімкни світло" onkeydown="if(event.key==='Enter')voiceTest($('vBtn'))"></label><button id="vBtn" onclick="voiceTest(this)">Виконати</button></div></div>
+
+    <div class="card"><h3>Останні команди</h3><div class="list" id="vLog">${voiceLogHtml()}</div></div>
+
+    <div class="card"><h3>Встановлення на Pi</h3><div class="muted">Один раз по SSH (≈250 МБ: Vosk і українська модель; оновлення — та сама команда):</div>
+      <code style="user-select:all;word-break:break-all">curl -fsSL https://raw.githubusercontent.com/AlexOn1803/iot-devices/${branch}/voice/install.sh | sudo bash</code>
+      <div class="muted">Плата-«вухо»: ESP32-S3 + мікрофон INMP441 + адресний світлодіод WS2812, скетч <code>firmware/voice_s3</code> у репозиторії.</div></div>
+  </div>`;
+}
+async function saveVoice(btn) {
+  const d = voiceDraft;
+  if (d.aliases.find((a) => !a.say.trim() || !a.key)) { toast("У кожної назви має бути фраза і пристрій"); return; }
+  const r = await act(btn, () => call("voice_set", { voice: { enabled: d.enabled, aliases: d.aliases, wake: d.wake.split(",").map((w) => w.trim()).filter(Boolean) } }), btn ? "Збережено" : null);
+  if (r) { voice.voice = r.voice; voiceDraft = null; render(); }
+}
+async function voiceTest(btn) {
+  const t = $("vTest").value.trim();
+  if (!t) { toast("Напиши фразу, напр. «увімкни світло»"); return; }
+  if (await act(btn, () => call("voice_test", { text: t }))) toast("Надіслав — результат з'явиться в «Останні команди»");
+}
+
 function settingsView() {
   if (!admin) return `<div class="page"><div class="muted">Завантаження…</div></div>`;
   if (!settingsView.asked) { settingsView.asked = true; setTimeout(conInfo, 0); }
