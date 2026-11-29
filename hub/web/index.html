@@ -914,11 +914,10 @@ function camCardHtml() {
 setInterval(voiceWatch, 5000);
 function voiceLevels(levels) {
   for (const [id, pct] of Object.entries(levels)) {
-    const bar = document.getElementById("lv_" + id), txt = document.getElementById("lt_" + id);
+    const bar = document.getElementById("lv_" + id);
     if (!bar) continue;
     bar.style.width = pct + "%";
     bar.style.background = pct > 85 ? "var(--warn)" : pct > 25 ? "var(--on)" : "var(--accent)";
-    if (txt) txt.textContent = pct < 8 ? "тиша — якщо говориш, а смужка не рухається, перевір мікрофон" : pct > 85 ? "дуже гучно" : "чую";
   }
 }
 function satCfgHtml(s) {
@@ -1065,11 +1064,11 @@ function satHtml(s) {
   const gear = s.online && !isPi ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
   // текст займає щонайменше ~220 px, а кнопки на вузькому екрані переносяться під нього
   return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t" style="flex:1 1 220px"><div>${esc(s.name || s.id)}</div>
-    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (isPi ? "мікрофон у USB Pi" : s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw && !isPi ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
+    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (isPi ? "мікрофон у USB Pi" : s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw && !isPi ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest && !isPi ? " · актуальна" : ""}</div>
     ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}
     ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}
     ${s.reconnects || s.reboots ? `<div class="s" style="color:var(--amber)">${s.reconnects ? `перепідключень: ${s.reconnects}${s.drop === "wifi" ? " (останнє — пропадав Wi-Fi)" : s.drop === "pi" ? " (останнє — рвалось з'єднання з Pi)" : ""}` : ""}${s.reconnects && s.reboots ? " · " : ""}${s.reboots ? `перезапусків плати: ${s.reboots} — перевір живлення` : ""}</div>` : ""}
-    ${s.online ? `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span class="s">мікрофон</span><div style="flex:1;max-width:220px;height:8px;background:var(--card2);border-radius:4px;overflow:hidden"><div id="lv_${esc(s.id)}" style="height:8px;width:0;background:var(--accent);transition:width .2s"></div></div></div><div class="s" id="lt_${esc(s.id)}"></div>` : ""}</div>${recBtn}${btn}${gear}${forget}
+    ${s.online ? `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span class="s">мікрофон</span><div style="flex:1;max-width:220px;height:8px;background:var(--card2);border-radius:4px;overflow:hidden"><div id="lv_${esc(s.id)}" style="height:8px;width:0;background:var(--accent);transition:width .2s"></div></div></div>` : ""}</div>${recBtn}${btn}${gear}${forget}
     ${voiceSatEdit === s.id && s.online ? `<div style="flex-basis:100%">${satCfgHtml(s)}</div>` : ""}
     <div id="rec_${esc(s.id)}" style="flex-basis:100%">${voiceRecHtml(s.id)}</div></div>`;
 }
