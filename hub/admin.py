@@ -747,6 +747,16 @@ class Admin:
         self.hub.broadcast({"t": "voice_event", "event": {"kind": "forget", "id": sid}, "sats": list(self.voice_sats.values())})
         return {}
 
+    async def on_voice_record(self, msg):
+        """Записати кілька секунд з плати й показати, що почув розпізнавач (перевірка мікрофона)."""
+        sat = self.voice_sats.get(str(msg.get("sat") or ""))
+        if not sat or not sat.get("online"):
+            raise IOError("Плата не на зв'язку")
+        if time.time() * 1000 - (self.voice_svc.get("at") or 0) > 150_000:
+            raise IOError("Голосовий сервіс iot-voice не на зв'язку")
+        self.hub.broadcast({"t": "voice_record", "sat": sat["id"], "sec": 5})
+        return {}
+
     async def on_voice_watch(self, msg):
         """Панель відкрила вкладку «Голос» — сервіс шле рівень звуку плат наступні 30 с (панель продовжує)."""
         self.hub.broadcast({"t": "voice_watch", "sec": 30})
@@ -829,6 +839,9 @@ class Admin:
             if ev.get("start"):
                 self.voice_sats = {}       # сервіс перезапустився — плати підключаться заново
             self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values()), "svc": self.voice_svc})
+            return {}
+        if ev.get("kind") == "rec":            # перевірка звуку плати: запис + що почув розпізнавач — лише панелі
+            self.hub.broadcast({"t": "voice_rec", "event": ev})
             return {}
         if ev.get("kind") == "level":          # рівень звуку плат (поки панель дивиться) — нікуди не пишемо
             self.hub.broadcast({"t": "voice_level", "levels": ev.get("levels") or {}})

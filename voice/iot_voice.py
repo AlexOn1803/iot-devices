@@ -66,6 +66,7 @@ class HubLink:
         self.on_audio = None    # callback(msg) — запис з мікрофона панелі
         self.on_cfg = None      # callback(msg) — налаштування плати з панелі
         self.watch_until = 0    # до коли слати панелі рівень звуку плат (поки відкрита вкладка «Голос»)
+        self.on_record = None   # callback(msg) — записати кілька секунд з плати для перевірки
         self.stt = "vosk"
         self.started = True
 
@@ -116,6 +117,8 @@ class HubLink:
             asyncio.get_event_loop().create_task(self.on_test(m.get("text", "")))
         elif t == "voice_audio" and self.on_audio:
             asyncio.get_event_loop().create_task(self.on_audio(m))
+        elif t == "voice_record" and self.on_record:
+            asyncio.get_event_loop().create_task(self.on_record(m))
         elif t == "voice_watch":
             self.watch_until = time.time() + min(60, float(m.get("sec") or 30))
         elif t == "voice_cfg" and self.on_cfg:
@@ -241,7 +244,8 @@ class Session:
         self.fed = 0                                  # скільки семплів віддано Vosk
         self.ring = collections.deque()               # (початок у семплах, bytes) — останні ~20 с поданого звуку
         self.ring_len = 0
-        self.pre = collections.deque(maxlen=12)       # ~0.4 с до початку мовлення (коли пропускаємо тишу)
+        self.pre = collections.deque(maxlen=25)       # ~0.8 с до початку мовлення (коли пропускаємо тишу)
+        self.recording = None                         # перевірка звуку з панелі: {"left": семплів, "buf", "loud"}
         self.noise = 300.0
         self.quiet = 0
         self.led_now = None
@@ -289,8 +293,8 @@ class Session:
         x = np.frombuffer(pcm, np.int16).astype(np.float32)
         rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
         if rms < self.noise * 2:
-            self.noise = 0.98 * self.noise + 0.02 * max(rms, 50.0)
-        return rms > self.noise * 2.5 + 80
+            self.noise = 0.98 * self.noise + 0.02 * max(rms, 30.0)
+        return rms > self.noise * 1.8 + 40     # м'якше: тихе мовлення здалеку теж іде в розпізнавач
 
     def measure(self, pcm):
         """Найгучніше за останні ~0.25 с, у відсотках (−60 дБ → 0 %, −10 дБ → 100 %)."""
@@ -305,13 +309,23 @@ class Session:
     async def audio(self, pcm):
         if self.svc.hub.watch_until > time.time():
             self.measure(pcm)
+        is_loud = self.loud(pcm)
+        if self.recording is not None:
+            r = self.recording
+            r["buf"] += pcm
+            r["chunks"] += 1
+            r["loud"] += 1 if is_loud else 0
+            r["left"] -= len(pcm) // 2
+            if r["left"] <= 0:
+                self.recording = None
+                asyncio.get_event_loop().create_task(self.svc.record_done(self, r))
         if self.svc.cfg.get("gate", True) and self.state == self.IDLE:
-            if self.loud(pcm):
+            if is_loud:
                 self.quiet = 0
             else:
                 self.quiet += len(pcm) // 2
-            # ~1.5 с тиші — Vosk уже закінчив фразу; далі тишу пропускаємо, тримаючи коротку передісторію
-            if self.quiet > RATE * 1.5:
+            # ~3 с тиші — Vosk уже закінчив фразу; далі тишу пропускаємо, тримаючи коротку передісторію
+            if self.quiet > RATE * 3:
                 self.pre.append(pcm)
                 return
             while self.pre:
@@ -517,6 +531,7 @@ class Service:
         self.hub.on_ota = self.update_board
         self.hub.on_audio = self.panel_audio
         self.hub.on_cfg = self.board_cfg
+        self.hub.on_record = self.record_start
         self.engines = Engines(cfg)
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
         from concurrent.futures import ThreadPoolExecutor
@@ -582,6 +597,45 @@ class Service:
             ok, info = False, res["error"]
         log.info("[мікрофон панелі] «%s» → %s %s", heard, "OK" if ok else "ПОМИЛКА", info)
         await hub.event({"kind": "cmd", "sat": "панель · мікрофон", "text": heard or "(тиша)", "ok": ok, "info": info, "req": req})
+
+    async def record_start(self, m):
+        s = next((x for x in self.sessions if x.info.get("id") == m.get("sat")), None)
+        if s is None:
+            return
+        sec = max(2.0, min(8.0, float(m.get("sec") or 5)))
+        s.recording = {"left": int(sec * RATE), "buf": bytearray(), "loud": 0, "chunks": 0}
+        await self.hub.event({"kind": "rec", "id": s.info.get("id"), "sat": s.name, "state": "recording", "sec": sec})
+
+    def analyze(self, pcm: bytes, loud_pct: int):
+        """Що почув Vosk у записі + цифри звуку."""
+        x = np.frombuffer(pcm, np.int16).astype(np.float32)
+        db = lambda v: round(20 * float(np.log10(max(float(v), 1.0) / 32768)), 1)
+        peak = float(np.max(np.abs(x))) if len(x) else 0.0
+        frames = x[: len(x) // 320 * 320].reshape(-1, 320) if len(x) >= 320 else x.reshape(1, -1)
+        frms = np.sqrt(np.mean(frames * frames, axis=1)) if frames.size else np.array([0.0])
+        text = self.recognize(pcm)
+        has_wake, rest = intents.split_wake(text, tuple(self.hub.voice.get("wake") or intents.WAKE))
+        return {"text": text, "wake": has_wake, "peak_db": db(peak), "speech_db": db(np.percentile(frms, 95)),
+                "noise_db": db(np.percentile(frms, 10)), "clip_pct": round(100 * float(np.mean(np.abs(x) >= 32000)), 2),
+                "dc": round(float(np.mean(x)), 1), "loud_pct": loud_pct}
+
+    async def record_done(self, s, r):
+        import base64, io, wave
+        pcm = bytes(r["buf"])
+        try:
+            info = await asyncio.get_event_loop().run_in_executor(self.pool, self.analyze, pcm,
+                                                                   int(100 * r["loud"] / max(1, r["chunks"])))
+        except Exception as e:
+            info = {"error": str(e)}
+        bio = io.BytesIO()
+        with wave.open(bio, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(pcm)
+        log.info("[%s] перевірка звуку: %s", s.name, {k: v for k, v in info.items()})
+        await self.hub.event(dict({"kind": "rec", "id": s.info.get("id"), "sat": s.name, "state": "done",
+                                   "wav": base64.b64encode(bio.getvalue()).decode()}, **info))
 
     async def board_cfg(self, m):
         s = next((x for x in self.sessions if x.info.get("id") == m.get("sat")), None)

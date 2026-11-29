@@ -91,6 +91,7 @@ async def main():
                 n = [100]
 
                 levels = []           # рівень мікрофона плат, що хаб розсилає панелям
+                recs = []             # результати «Перевірити звук»
 
                 async def call(t, **kw):
                     n[0] += 1
@@ -103,6 +104,8 @@ async def main():
                         j = json.loads(m.data)
                         if j.get("t") == "voice_level":
                             levels.append(j.get("levels") or {})
+                        if j.get("t") == "voice_rec":
+                            recs.append(j.get("event") or {})
                         if j.get("t") == "ack" and j.get("id") == n[0]:
                             return j
                     return {}
@@ -270,6 +273,37 @@ async def main():
                         a = await call("voice_get")
                         check("голос: голе з'єднання до iot-voice не з'являється в «Стані»",
                               not any(x.get("name") == "плата" for x in a.get("sats", [])))
+                        # «Перевірити звук»: 5 с з плати → що почув розпізнавач + запис
+                        import struct as _st2, wave as _wv, base64 as _b64
+                        r8, w8 = await asyncio.open_connection("127.0.0.1", 17830)
+                        h8 = json.dumps({"id": "rec1", "name": "Запис", "fw": "1"}).encode()
+                        w8.write(b"J" + _st2.pack("<H", len(h8)) + h8)
+                        await w8.drain()
+                        for _ in range(20):
+                            a = await call("voice_record", sat="rec1")
+                            if a.get("ok"):
+                                break
+                            await asyncio.sleep(0.3)
+                        check("голос: перевірка звуку запущена", a.get("ok") or print(a))
+                        wf8 = _wv.open(wav)
+                        pcm8 = wf8.readframes(wf8.getnframes()) + bytes(32000 * 3)
+                        for i in range(0, len(pcm8), 1024):
+                            w8.write(b"A" + _st2.pack("<H", len(pcm8[i:i + 1024])) + pcm8[i:i + 1024])
+                            await w8.drain()
+                            await asyncio.sleep(0.004)
+                        done = None
+                        for _ in range(40):
+                            await call("voice_get")
+                            done = next((e for e in recs if e.get("state") == "done" and e.get("id") == "rec1"), None)
+                            if done:
+                                break
+                            await asyncio.sleep(0.5)
+                        w8.close()
+                        ok_wav = bool(done and _b64.b64decode(done.get("wav", ""))[:4] == b"RIFF")
+                        check("голос: перевірка звуку — почуто «%s», «Джарвіс» %s" % ((done or {}).get("text"), "так" if (done or {}).get("wake") else "ні"),
+                              done and done.get("wake") and "світл" in done.get("text", "") and ok_wav)
+                        check("голос: у перевірці є цифри звуку", done and done.get("speech_db", -99) > -40 and done.get("clip_pct", 99) < 1)
+
                         # лічильники: перепідключення (з причиною) і перезапуски плати
                         import struct as _st
 

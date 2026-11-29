@@ -159,6 +159,7 @@ function connect() {
     else if (m.t === "voice") { if (voice && !voice.error) { voice.voice = m.voice; if (view.tab === "voice") softRender(); } }
     else if (m.t === "voice_event") onVoiceEvent(m);
     else if (m.t === "voice_level") voiceLevels(m.levels || {});
+    else if (m.t === "voice_rec") voiceRec(m.event || {});
     else if (m.t === "hub") {   // поза домом, через ретранслятор: чи на зв'язку сама Pi
       setConn(m.online, m.online ? null : "Raspberry Pi не на зв'язку");
       if (m.online) { ws.send(JSON.stringify({ t: "get" })); setTimeout(pollHubTemp, 500); }
@@ -888,6 +889,39 @@ function satCfgHtml(s) {
     <div class="row"><button class="primary" onclick="satCfgSave('${esc(s.id)}',this)">Зберегти</button><button class="ghost" onclick="voiceSatEdit=null;$('vStat').innerHTML=voiceStatHtml()">Скасувати</button></div>
   </div>`;
 }
+// перевірка звуку плати: 5 с запису → що почув розпізнавач, цифри й прослуховування
+const voiceRecs = {};
+async function satRecord(id, btn) {
+  if (await act(btn, () => call("voice_record", { sat: id }))) {
+    voiceRecs[id] = { state: "wait" };
+    const el = $("rec_" + id); if (el) el.innerHTML = voiceRecHtml(id);
+  }
+}
+function voiceRec(ev) {
+  if (!ev.id) return;
+  voiceRecs[ev.id] = ev.state === "recording" ? { state: "recording", sec: ev.sec } : Object.assign({ state: "done" }, ev);
+  const el = $("rec_" + ev.id); if (el) el.innerHTML = voiceRecHtml(ev.id);
+}
+function voiceRecHtml(id) {
+  const r = voiceRecs[id]; if (!r) return "";
+  if (r.state === "wait" || r.state === "recording")
+    return `<div class="status acc">● Записую ${r.sec || 5} с — скажи «Джарвіс, увімкни світло», як зазвичай</div>`;
+  if (r.error) return `<div class="status bad">Не вдалося: ${esc(r.error)}</div>`;
+  const tips = [];
+  if (r.speech_db < -45) tips.push("дуже тихо — збільш чутливість мікрофона (шестерня) або говори ближче");
+  if (r.clip_pct > 0.5) tips.push("перевантаження — зменш чутливість мікрофона");
+  if (r.speech_db - r.noise_db < 10) tips.push("голос ледве голосніший за шум — перевір мікрофон і дроти SCK/WS/SD, L/R на GND");
+  if (Math.abs(r.dc) > 2000) tips.push("сильний зсув сигналу — схоже на неправильне підключення мікрофона");
+  if (r.loud_pct < 5 && r.speech_db > -45) tips.push("фільтр тиші не помітив мовлення");
+  if (!r.text) tips.push("розпізнавач не почув жодного слова");
+  else if (!r.wake) tips.push("слово «Джарвіс» не почуто — спробуй чіткіше або ближче");
+  return `<div class="sub" style="margin-top:8px;gap:6px">
+    <div><b>Почув:</b> «${esc(r.text || "—")}» ${r.wake ? `<span class="status acc">· «Джарвіс» почуто ✓</span>` : ""}</div>
+    <div class="s">голос ${r.speech_db} дБ · шум ${r.noise_db} дБ · пік ${r.peak_db} дБ · перевантаження ${r.clip_pct}% · мовлення ${r.loud_pct}% часу</div>
+    ${r.wav ? `<audio controls src="data:audio/wav;base64,${r.wav}" style="width:100%;max-width:360px"></audio>` : ""}
+    ${tips.length ? `<div class="s" style="color:var(--amber)">${tips.map(esc).join("<br>")}</div>` : `<div class="s acc">Звук у нормі.</div>`}
+  </div>`;
+}
 async function satForget(id, btn) {
   if (await act(btn, () => call("voice_sat_forget", { sat: id }))) { voice.sats = (voice.sats || []).filter((x) => x.id !== id); $("vStat").innerHTML = voiceStatHtml(); }
 }
@@ -973,14 +1007,16 @@ function satHtml(s) {
   const btn = s.online && !(o && o.done == null) && voice.latest
     ? `<button class="small ${newer ? "primary" : ""}" onclick="voiceOta('${esc(s.id)}',this)">${newer ? "Оновити до " + esc(voice.latest) : "Перепрошити"}</button>` : "";
   const forget = s.online ? "" : `<button class="small ghost" title="Прибрати зі списку" aria-label="Прибрати плату зі списку" onclick="satForget('${esc(s.id)}',this)">✕</button>`;
+  const recBtn = s.online ? `<button class="small" title="Записати 5 с і показати, що почув розпізнавач" onclick="satRecord('${esc(s.id)}',this)">Перевірити звук</button>` : "";
   const gear = s.online ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
   return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
     <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
     ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}
     ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}
     ${s.reconnects || s.reboots ? `<div class="s" style="color:var(--amber)">${s.reconnects ? `перепідключень: ${s.reconnects}${s.drop === "wifi" ? " (останнє — пропадав Wi-Fi)" : s.drop === "pi" ? " (останнє — рвалось з'єднання з Pi)" : ""}` : ""}${s.reconnects && s.reboots ? " · " : ""}${s.reboots ? `перезапусків плати: ${s.reboots} — перевір живлення` : ""}</div>` : ""}
-    ${s.online ? `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span class="s">мікрофон</span><div style="flex:1;max-width:220px;height:8px;background:var(--card2);border-radius:4px;overflow:hidden"><div id="lv_${esc(s.id)}" style="height:8px;width:0;background:var(--accent);transition:width .2s"></div></div></div><div class="s" id="lt_${esc(s.id)}"></div>` : ""}</div>${btn}${gear}${forget}
-    ${voiceSatEdit === s.id && s.online ? `<div style="flex-basis:100%">${satCfgHtml(s)}</div>` : ""}</div>`;
+    ${s.online ? `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span class="s">мікрофон</span><div style="flex:1;max-width:220px;height:8px;background:var(--card2);border-radius:4px;overflow:hidden"><div id="lv_${esc(s.id)}" style="height:8px;width:0;background:var(--accent);transition:width .2s"></div></div></div><div class="s" id="lt_${esc(s.id)}"></div>` : ""}</div>${recBtn}${btn}${gear}${forget}
+    ${voiceSatEdit === s.id && s.online ? `<div style="flex-basis:100%">${satCfgHtml(s)}</div>` : ""}
+    <div id="rec_${esc(s.id)}" style="flex-basis:100%">${voiceRecHtml(s.id)}</div></div>`;
 }
 async function voiceOta(id, btn) {
   if (!confirm("Оновити прошивку голосової плати по Wi-Fi? Вона перезапуститься (~1 хв).")) return;
