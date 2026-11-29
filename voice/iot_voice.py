@@ -260,6 +260,8 @@ class Session:
     def name(self):
         return self.info.get("name") or self.info.get("id") or "плата"
 
+    # Рядки для плати — компактний JSON без пробілів: прошивки до 1.0.87 шукали саме "led":"…"
+    # (з пробілом команди світлодіода до плати не доходили)
     async def led(self, mode, **extra):
         if self.ota:          # під час оновлення в з'єднанні йде прошивка — нічого не вклинюємо
             return
@@ -267,7 +269,7 @@ class Session:
             return
         self.led_now = mode
         try:
-            self.writer.write((json.dumps(dict({"led": mode}, **extra), ensure_ascii=False) + "\n").encode())
+            self.writer.write((json.dumps(dict({"led": mode}, **extra), ensure_ascii=False, separators=(",", ":")) + "\n").encode())
             await self.writer.drain()
         except Exception:
             pass
@@ -423,7 +425,7 @@ class Session:
         import hashlib
         self.ota = True
         try:
-            hdr = json.dumps({"ota": len(blob), "md5": hashlib.md5(blob).hexdigest()}) + "\n"
+            hdr = json.dumps({"ota": len(blob), "md5": hashlib.md5(blob).hexdigest()}, separators=(",", ":")) + "\n"
             self.writer.write(hdr.encode())
             for i in range(0, len(blob), 8192):
                 self.writer.write(blob[i:i + 8192])
@@ -438,7 +440,7 @@ class Session:
 
     async def send_cfg(self, cfg):
         self.pending_cfg = dict(cfg)
-        self.writer.write((json.dumps(dict({"cfg": 1}, **cfg)) + "\n").encode())
+        self.writer.write((json.dumps(dict({"cfg": 1}, **cfg), separators=(",", ":")) + "\n").encode())
         await self.writer.drain()
 
     async def ptt(self):

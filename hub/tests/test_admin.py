@@ -259,12 +259,14 @@ async def main():
                             except OSError:
                                 await asyncio.sleep(0.5)
                         leds = []
+                        raw_leds = []       # як рядки виглядають байт у байт (плата шукала "led":"… без пробілів)
 
                         async def rd():
                             while True:
                                 ln = await r.readline()
                                 if not ln:
                                     return
+                                raw_leds.append(ln)
                                 leds.append(json.loads(ln)["led"])
                         rt = asyncio.get_event_loop().create_task(rd())
                         import struct, wave
@@ -370,6 +372,8 @@ async def main():
                         peak = max([lv.get("s3", 0) for lv in levels] or [0])
                         check("голос: панель бачить рівень мікрофона плати під час фрази (%d%%)" % peak, peak >= 30)
                         check("голос: світлодіод синій → виконую → зелений", "listen" in leds and leds[-1] == "ok")
+                        check("голос: команди плати — компактний JSON без пробілів",
+                              raw_leds and all(b'"led":"' in x and b'": ' not in x for x in raw_leds))
                         rt.cancel()
                         w.close()
 

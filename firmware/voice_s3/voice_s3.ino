@@ -255,10 +255,8 @@ void connectPi() {
 
 // Оновлення по Wi-Fi: Pi надсилає рядок {"ota":<розмір>,"md5":"…"} і одразу за ним саму прошивку тим самим з'єднанням
 void otaReceive(const String &line) {
-  int p = line.indexOf("\"ota\":");
-  size_t size = line.substring(p + 6).toInt();
-  int m = line.indexOf("\"md5\":\"");
-  String md5 = m >= 0 ? line.substring(m + 7, m + 39) : "";
+  size_t size = jsonInt(line, "ota", 0);
+  String md5 = jsonStr(line, "md5");
   Serial.printf("Оновлення прошивки: %u байт\n", (unsigned)size);
   if (!size || !Update.begin(size, U_FLASH)) {
     sendJson(String("{\"ota_err\":\"") + (size ? Update.errorString() : "розмір 0") + "\"}");
@@ -295,10 +293,23 @@ void otaReceive(const String &line) {
   setLed(L_ERR);
 }
 
+// Розбір простого JSON від Pi: ключ може бути з пробілами навколо «:» чи без ("led":"x" і "led": "x")
+int jsonPos(const String &line, const char *key) {
+  int p = line.indexOf(String("\"") + key + "\"");
+  if (p < 0) return -1;
+  p += strlen(key) + 2;
+  while (p < (int)line.length() && (line[p] == ' ' || line[p] == ':')) p++;
+  return p;
+}
 int jsonInt(const String &line, const char *key, int def) {
-  String k = String("\"") + key + "\":";
-  int p = line.indexOf(k);
-  return p < 0 ? def : line.substring(p + k.length()).toInt();
+  int p = jsonPos(line, key);
+  return p < 0 ? def : line.substring(p).toInt();
+}
+String jsonStr(const String &line, const char *key) {
+  int p = jsonPos(line, key);
+  if (p < 0 || p >= (int)line.length() || line[p] != '"') return "";
+  int e = line.indexOf('"', p + 1);
+  return e < 0 ? "" : line.substring(p + 1, e);
 }
 
 // Налаштування з панелі хаба: {"cfg":1,"led_pin":7,"led_count":1,"bright":120,"gain":2}
@@ -330,16 +341,14 @@ void readPi() {
   while (pi.available()) {
     char c = pi.read();
     if (c != '\n') { if (rxLine.length() < 300) rxLine += c; continue; }
-    if (rxLine.indexOf("\"ota\":") >= 0) { String l = rxLine; rxLine = ""; otaReceive(l); return; }
-    if (rxLine.indexOf("\"cfg\":") >= 0) { String l = rxLine; rxLine = ""; applyCfg(l); continue; }
-    int p = rxLine.indexOf("\"led\":\"");
-    if (p >= 0) {
-      String m = rxLine.substring(p + 7, rxLine.indexOf('"', p + 7));
+    if (jsonPos(rxLine, "ota") >= 0) { String l = rxLine; rxLine = ""; otaReceive(l); return; }
+    if (jsonPos(rxLine, "cfg") >= 0) { String l = rxLine; rxLine = ""; applyCfg(l); continue; }
+    String ledMode = jsonStr(rxLine, "led");
+    if (ledMode.length())
       for (int i = 0; i <= L_PORTAL; i++)
-        if (m == LED_NAMES[i]) setLed((Led)i);
-    }
-    int t = rxLine.indexOf("\"text\":\"");
-    if (t >= 0) Serial.println("Pi: " + rxLine.substring(t + 8, rxLine.lastIndexOf('"')));
+        if (ledMode == LED_NAMES[i]) setLed((Led)i);
+    String text = jsonStr(rxLine, "text");
+    if (text.length()) Serial.println("Pi: " + text);
     rxLine = "";
   }
 }
@@ -412,7 +421,9 @@ uint32_t lostMs() { return i2sOverflows * 32 + samplesDropped / 16; }
 void audioTick() {
   static int16_t pcm[CHUNK];
   bool sent = false;
-  while (xStreamBufferBytesAvailable(audioBuf) >= sizeof(pcm)) {
+  // не більше ~0.1 с звуку за раз — інакше loop() не виходить звідси (мережа шле якраз зі швидкістю звуку)
+  // і не обробляє команди Pi та сторінку плати
+  for (int k = 0; k < 3 && xStreamBufferBytesAvailable(audioBuf) >= sizeof(pcm); k++) {
     xStreamBufferReceive(audioBuf, pcm, sizeof(pcm), 0);
     if (pi.connected()) sendFrame('A', (uint8_t *)pcm, sizeof(pcm));
     sent = true;
