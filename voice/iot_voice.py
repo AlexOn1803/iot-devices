@@ -129,7 +129,7 @@ class HubLink:
         elif t == "voice_record" and self.on_record:
             asyncio.get_event_loop().create_task(self.on_record(m))
         elif t == "cam_watch" and self.on_cam:
-            self.on_cam(float(m.get("sec") or 30))
+            self.on_cam(float(m.get("sec") or 30), int(m.get("fps") or 5))
         elif t == "voice_watch":
             self.watch_until = time.time() + min(60, float(m.get("sec") or 30))
         elif t == "voice_cfg" and self.on_cfg:
@@ -747,16 +747,28 @@ class Camera:
         vids = sorted(glob.glob("/dev/video*"))
         return vids[0] if vids else None
 
-    def watch(self, sec):
+    fps = 5
+    proc = None
+
+    def watch(self, sec, fps=5):
         if self.svc.cfg.get("camera") == "off":
             return
         self.until = time.time() + min(60, sec)
+        fps = max(1, min(10, int(fps)))
+        if fps != self.fps:                 # інша частота — перезапустити ffmpeg з новим фільтром
+            self.fps = fps
+            if self.proc is not None and self.proc.returncode is None:
+                self.restart = True
+                self.proc.kill()
         if self.task is None or self.task.done():
             self.task = asyncio.get_event_loop().create_task(self.run())
 
     # як просити кадри в камери: спершу стиснені самою камерою (MJPEG) — у десятки разів менше даних по USB;
     # «сирі» YUYV на 640×480 часто не встигають, і ffmpeg доповнює неповний кадр нулями (зелена картинка)
-    MODES = (("mjpeg", "640x480", "10"), ("yuyv422", "640x480", "5"), ("yuyv422", "320x240", "10"))
+    # (а коли кадри приходять неповними — це видно з попереджень ffmpeg — береться наступний режим)
+    MODES = (("mjpeg", "640x480", "15"), ("mjpeg", "320x240", "15"), ("yuyv422", "320x240", "10"),
+             ("yuyv422", "640x480", "5"))
+    restart = False
 
     async def run(self):
         test_cmd = self.svc.cfg.get("camera_cmd")       # для тестів — підставна «камера»
@@ -774,18 +786,27 @@ class Camera:
             modes.remove(self.good_mode)
             modes.insert(0, self.good_mode)
         err = ""
-        for fmt, size, fps in modes:
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2", "-input_format", fmt,
-                   "-framerate", fps, "-video_size", size, "-i", dev,
-                   "-vf", "fps=2", "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+        i = 0
+        while i < len(modes):
+            fmt, size, rate = modes[i]
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-f", "v4l2", "-input_format", fmt,
+                   "-framerate", rate, "-video_size", size, "-i", dev,
+                   "-vf", "fps=%d" % self.fps, "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+            self.restart = False
+            await self.svc.hub.event({"kind": "cam", "info": "%s %s · %d к/с" % (
+                "MJPEG" if fmt == "mjpeg" else "YUYV", size.replace("x", "×"), self.fps)})
             frames, err = await self.stream(cmd)
+            if self.restart and time.time() < self.until:
+                continue                            # змінили частоту — той самий режим ще раз
             if frames:
-                if self.good_mode != (fmt, size, fps):
+                if self.good_mode != (fmt, size, rate):
                     log.info("камера %s: %s %s", dev, fmt, size)
-                self.good_mode = (fmt, size, fps)
+                self.good_mode = (fmt, size, rate)
                 return
+            log.info("камера %s: %s %s не підходить (%s)", dev, fmt, size, err)
             if time.time() >= self.until:
                 return
+            i += 1
         await self.svc.hub.event({"kind": "cam", "error": "камера не віддає картинку: %s" % (err or "немає кадрів")})
 
     good_mode = None
@@ -799,7 +820,23 @@ class Camera:
         except FileNotFoundError:
             return 0, "немає ffmpeg — онови хаб, він доставить"
         import base64
+        self.proc = proc
         buf, last, frames, err = b"", 0.0, 0, ""
+        broken = []                       # попередження ffmpeg про неповні/пошкоджені кадри
+
+        async def read_err():
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    return
+                t = line.decode("utf-8", "replace").strip()
+                low = t.lower()
+                if "dequeued v4l2 buffer contains" in low or "corrupt" in low or "overread" in low or "error while decoding" in low:
+                    broken.append(t)
+                elif t:
+                    self.last_err = t
+        errt = asyncio.get_event_loop().create_task(read_err())
+        self.last_err = ""
         try:
             while time.time() < self.until:
                 try:
@@ -807,10 +844,13 @@ class Camera:
                 except asyncio.TimeoutError:
                     data = None
                 if not data:
-                    try:
-                        err = (await asyncio.wait_for(proc.stderr.read(400), 1)).decode("utf-8", "replace").strip()
-                    except Exception:
-                        pass
+                    await asyncio.sleep(0.3)
+                    err = self.last_err
+                    break
+                # неповні кадри (камера/USB не встигає) — такий режим не годиться, пробуємо наступний
+                if len(broken) >= 3 and frames <= 30:
+                    err = "неповні кадри: " + broken[-1][:120]
+                    frames = 0
                     break
                 buf += data
                 while True:
@@ -821,12 +861,14 @@ class Camera:
                         break
                     jpg, buf = buf[a:b + 2], buf[b + 2:]
                     frames += 1
-                    if time.monotonic() - last >= 0.45:
+                    if time.monotonic() - last >= 0.9 / self.fps:
                         last = time.monotonic()
                         await self.svc.hub.event({"kind": "cam", "jpg": base64.b64encode(jpg).decode()})
         finally:
             if proc.returncode is None:
                 proc.kill()
+            errt.cancel()
+            self.proc = None
         return frames, err
 
 
@@ -839,7 +881,7 @@ class Service:
         self.hub.on_audio = self.panel_audio
         self.hub.on_cfg = self.board_cfg
         self.hub.on_record = self.record_start
-        self.hub.on_cam = lambda sec: self.camera.watch(sec)
+        self.hub.on_cam = lambda sec, fps=5: self.camera.watch(sec, fps)
         self.hub.on_connect = self.announce
         self.engines = Engines(cfg)
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")

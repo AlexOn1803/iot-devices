@@ -888,11 +888,13 @@ function voiceWatch() {
   if (Date.now() - voiceWatchAt > 20000) {
     voiceWatchAt = Date.now();
     send({ t: "voice_watch" });
-    if (camOn) send({ t: "cam_watch" });
+    if (camOn) send({ t: "cam_watch", fps: camFps });
   }
 }
 // камера Pi (USB-вебкамера): 2 кадри на секунду, лише поки її показують
-let camOn = localStorage.getItem("camOn") === "1", camLast = null, camErr = null, camAt = 0;
+let camOn = localStorage.getItem("camOn") === "1", camLast = null, camErr = null, camAt = 0, camInfo = "";
+let camFps = Number(localStorage.getItem("camFps") || 5);
+function camSetFps(v) { camFps = Number(v); localStorage.setItem("camFps", camFps); voiceWatchAt = 0; voiceWatch(); }
 function camToggle() {
   camOn = !camOn; localStorage.setItem("camOn", camOn ? "1" : "0");
   if (camOn) { camErr = null; voiceWatchAt = 0; voiceWatch(); }
@@ -900,15 +902,18 @@ function camToggle() {
 }
 function camFrame(m) {
   if (m.jpg) { camLast = m.jpg; camErr = null; camAt = Date.now(); } else if (m.error) camErr = m.error;
+  if (m.info) { camInfo = m.info; camErr = null; }
   const img = $("camImg");
   if (img && m.jpg) { img.src = "data:image/jpeg;base64," + m.jpg; img.style.display = ""; }
-  const st = $("camSt"); if (st) st.textContent = camErr || (camLast ? "наживо · 2 кадри/с" : "");
+  const st = $("camSt"); if (st) st.textContent = camStatus();
 }
+const camStatus = () => camErr || (camLast ? "наживо · " + (camInfo || camFps + " к/с") : camInfo ? "вмикаю камеру · " + camInfo : "вмикаю камеру…");
 function camCardHtml() {
   return `<div class="card" id="camCard"><div class="row" style="align-items:center"><h3 style="flex:1;margin:0">Камера Pi</h3>
       <button class="small ${camOn ? "" : "primary"}" onclick="camToggle()">${camOn ? "Вимкнути" : "Показати"}</button></div>
     ${camOn ? `<img id="camImg" alt="Камера Pi" style="width:100%;max-width:640px;border-radius:12px;background:var(--card2);${camLast ? "" : "display:none"}" src="${camLast ? "data:image/jpeg;base64," + camLast : ""}">
-      <div class="s muted" id="camSt">${esc(camErr || (camLast ? "наживо · 2 кадри/с" : "вмикаю камеру…"))}</div>` : `<div class="muted">USB-камера, вставлена в Raspberry Pi. Картинка йде, лише поки вона тут показана.</div>`}
+      <div class="row" style="align-items:center"><div class="s muted" id="camSt" style="flex:1">${esc(camStatus())}</div>
+        <label class="c" style="font-size:13px">кадрів/с <select onchange="camSetFps(this.value)">${[2, 5, 10].map((f) => `<option ${camFps === f ? "selected" : ""}>${f}</option>`).join("")}</select></label></div>` : `<div class="muted">USB-камера, вставлена в Raspberry Pi. Картинка йде, лише поки вона тут показана.</div>`}
   </div>`;
 }
 setInterval(voiceWatch, 5000);

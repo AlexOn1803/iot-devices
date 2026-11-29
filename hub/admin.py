@@ -782,7 +782,11 @@ class Admin:
         """Панель показує камеру Pi — сервіс шле кадри наступні 30 с (панель продовжує)."""
         if time.time() * 1000 - (self.voice_svc.get("at") or 0) > 150_000:
             raise IOError("Голосовий сервіс iot-voice не на зв'язку (він же показує камеру)")
-        self.hub.broadcast({"t": "cam_watch", "sec": 30})
+        try:
+            fps = max(1, min(10, int(msg.get("fps") or 5)))
+        except (TypeError, ValueError):
+            fps = 5
+        self.hub.broadcast({"t": "cam_watch", "sec": 30, "fps": fps})
         return {}
 
     async def on_voice_watch(self, msg):
@@ -869,7 +873,7 @@ class Admin:
             self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values()), "svc": self.voice_svc})
             return {}
         if ev.get("kind") == "cam":            # кадр з камери Pi (або помилка) — лише розіслати панелям
-            self.hub.broadcast({"t": "cam", "jpg": ev.get("jpg"), "error": ev.get("error")})
+            self.hub.broadcast({"t": "cam", "jpg": ev.get("jpg"), "error": ev.get("error"), "info": ev.get("info")})
             return {}
         if ev.get("kind") == "rec":            # перевірка звуку плати: запис + що почув розпізнавач — лише панелі
             self.hub.broadcast({"t": "voice_rec", "event": ev})
