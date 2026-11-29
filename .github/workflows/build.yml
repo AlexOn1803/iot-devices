@@ -91,6 +91,8 @@ jobs:
           timeout 180 python3 hub/tests/test_server.py
           timeout 120 python3 hub/tests/test_admin.py
           python3 voice/tests/test_intents.py
+          python3 voice/tests/test_adpcm.py
+          timeout 60 python3 voice/tests/test_piled.py
           timeout 60 python3 voice/tests/test_backlog.py
           bash -n voice/install.sh
           bash -n hub/install.sh
