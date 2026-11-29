@@ -24,6 +24,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import intents  # noqa: E402
+import adpcm  # noqa: E402
 
 log = logging.getLogger("iot-voice")
 CONFIG_PATH = os.environ.get("IOT_VOICE_CONFIG", "/etc/iot-hub/voice.json")
@@ -248,6 +249,7 @@ class Session:
         self.recording = None                         # перевірка звуку з панелі: {"left": семплів, "buf", "loud"}
         self.busy = 0.0                               # скільки часу пішло на Vosk (для журналу «Pi не встигає»)
         self.loss_ms = 0                              # скільки звуку втратила плата від старту (повідомляє сама)
+        self.loss_info = {}                           # {"ovf_ms" — мікрофон, "drop_ms" — Wi-Fi, "rssi"}
         self.dropped = 0.0                            # скільки секунд звуку відкинуто через відставання
         self.noise = 300.0
         self.quiet = 0
@@ -479,6 +481,9 @@ class Session:
                 hdr = await asyncio.wait_for(self.reader.readexactly(3), 15)
                 kind, n = hdr[0:1], struct.unpack("<H", hdr[1:3])[0]
                 data = await self.reader.readexactly(n) if n else b""
+                if kind == b"D":                   # стиснутий звук (IMA ADPCM, 4 біти) — розпакувати
+                    data = adpcm.decode(data)
+                    kind = b"A"
                 if kind == b"A":
                     # Pi не встигає: у спокої тримаємо не більше ~2 с (потрібне лише свіже), під час команди — ~13 с
                     limit = 60 if self.state == self.IDLE and self.recording is None else 400
@@ -507,10 +512,14 @@ class Session:
                                                   "drop": j.get("drop") or "", "fw": j.get("fw"), "online": True})
                         self.led_now = None
                         await self.led("idle" if self.svc.hub.connected else "nohub")
+                        # плата з 1.0.88 і новіше переходить на стиснений звук лише після цього рядка
+                        self.writer.write(b'{"codec":"adpcm"}\n')
+                        await self.writer.drain()
                     if j.get("ptt"):
                         await self.ptt()
-                    if "loss_ms" in j:                # плата губить звук (мікрофон не встигає за Wi-Fi)
+                    if "loss_ms" in j:                # плата губить звук (мікрофон чи Wi-Fi не встигає)
                         self.loss_ms = int(j["loss_ms"] or 0)
+                        self.loss_info = {k: j.get(k) for k in ("ovf_ms", "drop_ms", "rssi") if j.get(k) is not None}
                     if (j.get("cfg_ok") and j.get("restart")) or j.get("ota_ok"):
                         self.svc.seen.setdefault(self.info.get("id"), {"connects": 0, "reboots": 0, "up": None})["expected"] = True
                     if j.get("cfg_ok"):
@@ -625,7 +634,8 @@ class Service:
         if s is None:
             return
         sec = max(2.0, min(8.0, float(m.get("sec") or 5)))
-        s.recording = {"left": int(sec * RATE), "buf": bytearray(), "loud": 0, "chunks": 0, "loss0": s.loss_ms}
+        s.recording = {"left": int(sec * RATE), "buf": bytearray(), "loud": 0, "chunks": 0, "loss0": s.loss_ms,
+                       "drop0": s.loss_info.get("drop_ms", 0)}
         await self.hub.event({"kind": "rec", "id": s.info.get("id"), "sat": s.name, "state": "recording", "sec": sec})
 
     def analyze(self, pcm: bytes, loud_pct: int):
@@ -663,6 +673,8 @@ class Service:
             info = {"error": str(e)}
         await asyncio.sleep(2.5)                      # плата шле лічильник втрат раз на 2 с
         info["lost_ms"] = max(0, s.loss_ms - r["loss0"])
+        info["wifi_lost_ms"] = max(0, (s.loss_info.get("drop_ms") or 0) - r["drop0"])   # з них — через слабкий Wi-Fi
+        info["rssi"] = s.loss_info.get("rssi") or s.info.get("rssi")
         bio = io.BytesIO()
         with wave.open(bio, "wb") as w:
             w.setnchannels(1)

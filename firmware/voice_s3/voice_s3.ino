@@ -15,6 +15,8 @@
 #include "config.h"
 
 extern volatile bool audioPaused;   // нижче, у розділі «звук»
+extern bool useAdpcm;               // стиснення звуку (теж у розділі «звук»)
+extern int adPred, adIdx;
 
 // версію підставляє збірка на GitHub (fw_version.h); зібрана вручну в Arduino IDE — «dev»
 #if __has_include("fw_version.h")
@@ -206,10 +208,16 @@ bool wasConnected = false;
 uint32_t drops = 0, lostAt = 0;   // скільки разів рвався зв'язок з Pi після старту, коли востаннє
 const char *dropWhy = "";         // "wifi" — пропав Wi-Fi, "pi" — Wi-Fi є, а з'єднання з Pi обірвалось
 
+// Один кадр — одним записом (заголовок разом з даними): удвічі менше пакетів у слабкому Wi-Fi
+static uint8_t txBuf[3 + 4 * 1024 * 2];
+uint32_t netShort = 0;                       // скільки разів мережа не прийняла кадр повністю
 void sendFrame(char kind, const uint8_t *data, uint16_t len) {
-  uint8_t h[3] = {(uint8_t)kind, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8)};
-  pi.write(h, 3);
-  if (len) pi.write(data, len);
+  if (len > sizeof(txBuf) - 3) return;
+  txBuf[0] = (uint8_t)kind;
+  txBuf[1] = (uint8_t)(len & 0xFF);
+  txBuf[2] = (uint8_t)(len >> 8);
+  if (len) memcpy(txBuf + 3, data, len);
+  if (pi.write(txBuf, len + 3) != (size_t)len + 3) netShort++;
 }
 
 void sendJson(const String &j) { sendFrame('J', (const uint8_t *)j.c_str(), j.length()); }
@@ -245,6 +253,9 @@ void connectPi() {
   port = piPort;
   wasConnected = true;
   lostAt = 0;
+  useAdpcm = false;                          // стиснення — лише після підтвердження від Pi
+  adPred = 0;
+  adIdx = 0;
   pi.setNoDelay(true);
   Serial.printf("Підключено до Pi %s:%u\n", ip.toString().c_str(), port);
   sendJson("{\"id\":\"" + devId + "\",\"name\":\"" + devName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_NAME "\",\"led_pin\":" + String(ledPin) + ",\"led_count\":" + String(ledCount) +
@@ -347,6 +358,10 @@ void readPi() {
     if (ledMode.length())
       for (int i = 0; i <= L_PORTAL; i++)
         if (ledMode == LED_NAMES[i]) setLed((Led)i);
+    if (jsonStr(rxLine, "codec") == "adpcm" && !useAdpcm) {
+      useAdpcm = true;
+      Serial.println("Pi розпаковує ADPCM — шлю звук стиснутим (8 КБ/с)");
+    }
     String text = jsonStr(rxLine, "text");
     if (text.length()) Serial.println("Pi: " + text);
     rxLine = "";
@@ -416,23 +431,84 @@ void audioTask(void *) {
 }
 
 // скільки мілісекунд звуку втрачено від старту (DMA-переповнення ≈ 32 мс кожне)
-uint32_t lostMs() { return i2sOverflows * 32 + samplesDropped / 16; }
+// IMA ADPCM: 4 біти на семпл — звук у 4 рази менший (8 КБ/с замість 32), для слабкого Wi-Fi.
+// Вмикається, лише коли Pi повідомив, що вміє розпаковувати ({"codec":"adpcm"}).
+// Кадр 'D': [предиктор int16][індекс кроку][0][коди по 4 біти, молодший — перший]
+static const int16_t adStep[89] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+  66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+  724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
+  4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
+  27086, 29794, 32767};
+static const int8_t adIndex[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+bool useAdpcm = false;
+int adPred = 0, adIdx = 0;
+
+size_t adpcmEncode(const int16_t *in, size_t n, uint8_t *out) {
+  out[0] = adPred & 0xFF;
+  out[1] = (adPred >> 8) & 0xFF;
+  out[2] = adIdx;
+  out[3] = 0;
+  uint8_t *o = out + 4;
+  for (size_t i = 0; i < n; i++) {
+    int step = adStep[adIdx], diff = in[i] - adPred, code = 0;
+    if (diff < 0) { code = 8; diff = -diff; }
+    int vpd = step >> 3;
+    if (diff >= step) { code |= 4; diff -= step; vpd += step; }
+    step >>= 1;
+    if (diff >= step) { code |= 2; diff -= step; vpd += step; }
+    step >>= 1;
+    if (diff >= step) { code |= 1; vpd += step; }
+    adPred += (code & 8) ? -vpd : vpd;
+    if (adPred > 32767) adPred = 32767; else if (adPred < -32768) adPred = -32768;
+    adIdx += adIndex[code];
+    if (adIdx < 0) adIdx = 0; else if (adIdx > 88) adIdx = 88;
+    if (i & 1) o[i >> 1] |= code << 4; else o[i >> 1] = code;
+  }
+  return 4 + (n + 1) / 2;
+}
+
+uint32_t ovfMs() { return i2sOverflows * 32; }         // загубив мікрофонний DMA (завдання не встигло прочитати)
+uint32_t dropMs() { return samplesDropped / 16; }      // загубив буфер перед відправкою (Wi-Fi не встигав)
+uint32_t lostMs() { return ovfMs() + dropMs(); }
+int lastRssi = 0;
+uint32_t diagAt = 0;
 
 void audioTick() {
-  static int16_t pcm[CHUNK];
+  static uint8_t pcm[4 * CHUNK * 2];
+  static uint8_t packed[4 + 4 * CHUNK / 2];
   bool sent = false;
-  // не більше ~0.1 с звуку за раз — інакше loop() не виходить звідси (мережа шле якраз зі швидкістю звуку)
-  // і не обробляє команди Pi та сторінку плати
-  for (int k = 0; k < 3 && xStreamBufferBytesAvailable(audioBuf) >= sizeof(pcm); k++) {
-    xStreamBufferReceive(audioBuf, pcm, sizeof(pcm), 0);
-    if (pi.connected()) sendFrame('A', (uint8_t *)pcm, sizeof(pcm));
+  // відправляємо порціями до 4 кадрів (128 мс) одним записом, але не довше ~60 мс за прохід loop(),
+  // щоб лишався час на команди Pi й сторінку плати
+  uint32_t t0 = millis();
+  while (millis() - t0 < 60) {
+    size_t avail = xStreamBufferBytesAvailable(audioBuf) / (CHUNK * 2);
+    if (!avail) break;
+    size_t n = (avail > 4 ? 4 : avail) * CHUNK * 2;
+    xStreamBufferReceive(audioBuf, pcm, n, 0);
+    if (pi.connected()) {
+      if (useAdpcm) sendFrame('D', packed, adpcmEncode((const int16_t *)pcm, n / 2, packed));
+      else sendFrame('A', pcm, n);
+    }
     sent = true;
   }
-  // раз на 2 с, якщо щось губилося, — повідомити Pi (видно в «Перевірити звук»)
+  // раз на 2 с, якщо щось губилося або змінився сигнал Wi-Fi, — повідомити Pi (видно в «Перевірити звук»)
   if (pi.connected() && millis() - lossSentAt > 2000) {
     lossSentAt = millis();
     uint32_t l = lostMs();
-    if (l != lossSentMs) { lossSentMs = l; sendJson("{\"loss_ms\":" + String(l) + "}"); }
+    int rssi = WiFi.RSSI();
+    if (l != lossSentMs || abs(rssi - lastRssi) >= 3) {
+      lossSentMs = l;
+      lastRssi = rssi;
+      sendJson("{\"loss_ms\":" + String(l) + ",\"ovf_ms\":" + String(ovfMs()) + ",\"drop_ms\":" + String(dropMs()) +
+               ",\"net_short\":" + String(netShort) + ",\"rssi\":" + String(rssi) + "}");
+    }
+  }
+  // діагностика в USB раз на 5 с (Serial не блокує, навіть якщо порт ніхто не читає)
+  if (millis() - diagAt > 5000) {
+    diagAt = millis();
+    Serial.printf("звук: втрачено мікрофоном %u мс, через Wi-Fi %u мс, у буфері %u мс; Wi-Fi %d дБм; Pi %s\n",
+                  (unsigned)ovfMs(), (unsigned)dropMs(), (unsigned)(xStreamBufferBytesAvailable(audioBuf) / 32),
+                  WiFi.RSSI(), pi.connected() ? "на зв'язку" : "немає");
   }
   if (!sent) delay(4);                       // нема звуку — дати час Wi-Fi (не крутити loop() вхолосту)
 }
@@ -464,6 +540,9 @@ void buttonTick() {
 // ------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+#if ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE
+  Serial.setTxTimeoutMs(0);                   // USB у ПК, але порт ніхто не читає — не чекати на кожному print
+#endif
   delay(300);
   pinMode(BTN_PIN, INPUT_PULLUP);
   uint64_t mac = ESP.getEfuseMac();             // MAC з eFuse (Wi-Fi ще не запущено)
@@ -483,7 +562,7 @@ void setup() {
 #endif
   ledColor(0, 0, 0);
 
-  audioBuf = xStreamBufferCreate(RATE * 2, sizeof(int16_t) * CHUNK);   // 1 с звуку
+  audioBuf = xStreamBufferCreate(RATE * 2 * 2, sizeof(int16_t) * CHUNK);   // 2 с звуку — пережити просідання Wi-Fi
   if (!micBegin()) Serial.println("Помилка I2S: перевір піни мікрофона в config.h");
   else xTaskCreatePinnedToCore(audioTask, "audio", 4096, NULL, 5, NULL, ARDUINO_RUNNING_CORE);
 

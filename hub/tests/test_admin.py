@@ -266,8 +266,9 @@ async def main():
                                 ln = await r.readline()
                                 if not ln:
                                     return
-                                raw_leds.append(ln)
-                                leds.append(json.loads(ln)["led"])
+                                if b'"led"' in ln:
+                                    raw_leds.append(ln)
+                                    leds.append(json.loads(ln)["led"])
                         rt = asyncio.get_event_loop().create_task(rd())
                         import struct, wave
                         _, w0 = await asyncio.open_connection("127.0.0.1", 17830)   # як сканер портів

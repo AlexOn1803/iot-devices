@@ -17,6 +17,9 @@ from aiohttp import web
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import iot_voice  # noqa: E402
+import adpcm  # noqa: E402
+
+ADPCM = os.environ.get("VOICE_TEST_ADPCM") == "1"   # плата шле стиснений звук (IMA ADPCM)
 
 DEVICES = [{"key": "t1", "name": "Бойлер", "kind": "tuya"}, {"key": "t2", "name": "Обігрівач", "kind": "tuya"},
            {"key": "e1", "name": "Кухня", "kind": "esp"}, {"key": "hub", "name": "Raspberry Pi", "kind": "hub"}]
@@ -59,24 +62,33 @@ async def fake_hub(port, log):
 
 async def board(port, wav_path, speed=4.0):
     r, w = await asyncio.open_connection("127.0.0.1", port)
-    leds = []
+    leds, codec = [], []
 
     async def reader():
         while True:
             line = await r.readline()
             if not line:
                 return
-            leds.append(json.loads(line)["led"])
+            j = json.loads(line)
+            if "led" in j:                 # ще бувають {"codec":"adpcm"} тощо
+                leds.append(j["led"])
+            if j.get("codec") == "adpcm":
+                codec.append(1)
     rt = asyncio.get_event_loop().create_task(reader())
     hello = json.dumps({"id": "test", "name": "тест", "fw": "0"}).encode()
     w.write(b"J" + struct.pack("<H", len(hello)) + hello)
     wf = wave.open(wav_path)
     assert wf.getframerate() == 16000 and wf.getnchannels() == 1
+    enc = adpcm.Encoder() if ADPCM else None
     while True:
         d = wf.readframes(512)
         if not d:
             break
-        w.write(b"A" + struct.pack("<H", len(d)) + d)
+        if enc and codec:              # як прошивка 1.0.88+: стиснений звук, коли Pi підтвердив
+            p = enc.encode(d)
+            w.write(b"D" + struct.pack("<H", len(p)) + p)
+        else:
+            w.write(b"A" + struct.pack("<H", len(d)) + d)
         await w.drain()
         await asyncio.sleep(512 / 16000 / speed)
     silence = b"\0" * 1024
