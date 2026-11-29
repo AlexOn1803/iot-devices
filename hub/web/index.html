@@ -160,6 +160,7 @@ function connect() {
     else if (m.t === "voice_event") onVoiceEvent(m);
     else if (m.t === "voice_level") voiceLevels(m.levels || {});
     else if (m.t === "voice_rec") voiceRec(m.event || {});
+    else if (m.t === "cam") camFrame(m);
     else if (m.t === "hub") {   // поза домом, через ретранслятор: чи на зв'язку сама Pi
       setConn(m.online, m.online ? null : "Raspberry Pi не на зв'язку");
       if (m.online) { ws.send(JSON.stringify({ t: "get" })); setTimeout(pollHubTemp, 500); }
@@ -861,7 +862,31 @@ const GEAR_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" st
 let voiceWatchAt = 0;
 function voiceWatch() {
   if (view.tab !== "voice" || !ws || ws.readyState !== 1) return;
-  if (Date.now() - voiceWatchAt > 20000) { voiceWatchAt = Date.now(); send({ t: "voice_watch" }); }
+  if (Date.now() - voiceWatchAt > 20000) {
+    voiceWatchAt = Date.now();
+    send({ t: "voice_watch" });
+    if (camOn) send({ t: "cam_watch" });
+  }
+}
+// камера Pi (USB-вебкамера): 2 кадри на секунду, лише поки її показують
+let camOn = localStorage.getItem("camOn") === "1", camLast = null, camErr = null, camAt = 0;
+function camToggle() {
+  camOn = !camOn; localStorage.setItem("camOn", camOn ? "1" : "0");
+  if (camOn) { camErr = null; voiceWatchAt = 0; voiceWatch(); }
+  const el = $("camCard"); if (el) el.outerHTML = camCardHtml();
+}
+function camFrame(m) {
+  if (m.jpg) { camLast = m.jpg; camErr = null; camAt = Date.now(); } else if (m.error) camErr = m.error;
+  const img = $("camImg");
+  if (img && m.jpg) { img.src = "data:image/jpeg;base64," + m.jpg; img.style.display = ""; }
+  const st = $("camSt"); if (st) st.textContent = camErr || (camLast ? "наживо · 2 кадри/с" : "");
+}
+function camCardHtml() {
+  return `<div class="card" id="camCard"><div class="row" style="align-items:center"><h3 style="flex:1;margin:0">Камера Pi</h3>
+      <button class="small ${camOn ? "" : "primary"}" onclick="camToggle()">${camOn ? "Вимкнути" : "Показати"}</button></div>
+    ${camOn ? `<img id="camImg" alt="Камера Pi" style="width:100%;max-width:640px;border-radius:12px;background:var(--card2);${camLast ? "" : "display:none"}" src="${camLast ? "data:image/jpeg;base64," + camLast : ""}">
+      <div class="s muted" id="camSt">${esc(camErr || (camLast ? "наживо · 2 кадри/с" : "вмикаю камеру…"))}</div>` : `<div class="muted">USB-камера, вставлена в Raspberry Pi. Картинка йде, лише поки вона тут показана.</div>`}
+  </div>`;
 }
 setInterval(voiceWatch, 5000);
 function voiceLevels(levels) {
@@ -1008,14 +1033,15 @@ function voiceStatHtml() {
 }
 function satHtml(s) {
   const o = s.ota && (s.ota.done == null || Date.now() + voiceSkew - s.ota.at < 120000) ? s.ota : null;
-  const newer = voice.latest && s.fw && s.fw !== voice.latest;
-  const btn = s.online && !(o && o.done == null) && voice.latest
+  const isPi = s.board === "pi";          // мікрофон, вставлений у саму Pi — прошивки в нього немає
+  const newer = !isPi && voice.latest && s.fw && s.fw !== voice.latest;
+  const btn = !isPi && s.online && !(o && o.done == null) && voice.latest
     ? `<button class="small ${newer ? "primary" : ""}" onclick="voiceOta('${esc(s.id)}',this)">${newer ? "Оновити до " + esc(voice.latest) : "Перепрошити"}</button>` : "";
   const forget = s.online ? "" : `<button class="small ghost" title="Прибрати зі списку" aria-label="Прибрати плату зі списку" onclick="satForget('${esc(s.id)}',this)">✕</button>`;
   const recBtn = s.online ? `<button class="small" title="Записати 5 с і показати, що почув розпізнавач" onclick="satRecord('${esc(s.id)}',this)">Перевірити звук</button>` : "";
-  const gear = s.online ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
+  const gear = s.online && !isPi ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
   return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
-    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
+    <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (isPi ? "мікрофон у USB Pi" : s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw && !isPi ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
     ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}
     ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}
     ${s.reconnects || s.reboots ? `<div class="s" style="color:var(--amber)">${s.reconnects ? `перепідключень: ${s.reconnects}${s.drop === "wifi" ? " (останнє — пропадав Wi-Fi)" : s.drop === "pi" ? " (останнє — рвалось з'єднання з Pi)" : ""}` : ""}${s.reconnects && s.reboots ? " · " : ""}${s.reboots ? `перезапусків плати: ${s.reboots} — перевір живлення` : ""}</div>` : ""}
@@ -1051,6 +1077,7 @@ function voiceView() {
   const outSel = (a, i) => (dev(a.key) || {}).kind === "esp" ? `<label class="f" style="max-width:200px">Вихід<select onchange="voiceDraft.aliases[${i}].comp=Number(this.value)"><option value="-1">перший вихід</option>${comps(a.key).filter((c) => OUT_TYPES.includes(c.t)).map((c) => `<option value="${c.i}" ${a.comp === c.i ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : "";
   const branch = (admin && admin.hub && admin.hub.channel) === "main" ? "main" : "dev";
   return `<div class="page stack">
+    ${camCardHtml()}
     <div class="card"><h3>Стан</h3><div id="vStat" class="stack">${voiceStatHtml()}</div>
       <label class="c"><input type="checkbox" ${d.enabled ? "checked" : ""} onchange="voiceDraft.enabled=this.checked;saveVoice(null)"> виконувати голосові команди</label></div>
 

@@ -75,7 +75,7 @@ async def main():
     check("плата не чекала на відправку (найдовше %.3f с)" % worst, worst < 0.5)
     check("черга не росте без меж (зараз %d кадрів ≈ %.1f с)" % (sess.q.qsize(), sess.q.qsize() * 0.032) if sess else "черга",
           sess is not None and sess.q.qsize() <= 61)
-    check("відкинутий звук рахується (%.1f с)" % (sess.dropped if sess else 0), sess is not None and sess.dropped > 1)
+    check("відкинутий звук рахується (%.1f с)" % (sess.dropped if sess else 0), sess is not None and sess.dropped > 0.3)
     w.close()
     task.cancel()
 

@@ -22,6 +22,16 @@ say "Файли сервісу"
 mkdir -p "$DIR/models" "$DIR/hf"
 for f in iot_voice.py intents.py adpcm.py; do curl -fsSL "$RAW/voice/$f" -o "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"; done
 
+# мікрофон і камера, вставлені в саму Pi: arecord (alsa-utils), ffmpeg, v4l2-ctl — і при швидкому оновленні
+NEED=""
+command -v arecord >/dev/null || NEED="$NEED alsa-utils"
+command -v ffmpeg >/dev/null || NEED="$NEED ffmpeg"
+command -v v4l2-ctl >/dev/null || NEED="$NEED v4l-utils"
+if [ -n "$NEED" ]; then
+  say "Пакети для мікрофона й камери Pi:$NEED"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $NEED >/dev/null || echo "Не вдалося встановити:$NEED"
+fi
+
 if [ "${IOT_VOICE_QUICK:-0}" != "1" ]; then
   say "Пакети (кілька хвилин)"
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv unzip curl avahi-daemon >/dev/null
@@ -60,6 +70,8 @@ Wants=network-online.target
 
 [Service]
 User=iothub
+# мікрофон (audio) і камера (video), вставлені в саму Pi
+SupplementaryGroups=audio video
 Environment=IOT_VOICE_CONFIG=$CONF
 Environment=HF_HOME=$DIR/hf
 Environment=HF_HUB_OFFLINE=1

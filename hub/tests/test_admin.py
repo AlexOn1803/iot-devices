@@ -380,6 +380,11 @@ async def main():
                         check("голос: плата, що стартувала заново сама, — перезапуск", x2.get("reboots") == 1)
                         check("голос: перезапуск після зміни налаштувань не рахується як збій", x3.get("reboots") == 1)
                         await call("voice_watch")    # панель відкрила вкладку «Голос» — хочемо бачити рівень
+                        # з'єднання «плати» — свіже: мовчазне довше 15 с сервіс закриває (так і має бути)
+                        rt.cancel()
+                        w.close()
+                        r, w = await asyncio.open_connection("127.0.0.1", 17830)
+                        rt = asyncio.get_event_loop().create_task(rd())
                         h = json.dumps({"id": "s3", "name": "Вітальня", "fw": "test"}).encode()
                         w.write(b"J" + struct.pack("<H", len(h)) + h)
                         wf = wave.open(wav)

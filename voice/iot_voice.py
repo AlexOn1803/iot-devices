@@ -38,6 +38,8 @@ DEFAULTS = {
     "listen_sec": 6,          # скільки чекати команду після самого «Джарвіс»
     "whisper": "",            # "", "base", "small" — Whisper як запасний, коли Vosk почув щось незрозуміле
     "gate": True,             # не ганяти Vosk по тиші (економить процесор Pi)
+    "local_mic": "auto",      # мікрофон, вставлений у саму Pi (USB, вебкамера, USB-звукова карта): auto / off / ALSA-пристрій
+    "camera": "auto",         # USB-камера Pi для перегляду в панелі: auto / off / /dev/videoN
 }
 
 
@@ -66,6 +68,8 @@ class HubLink:
         self.on_ota = None      # callback(msg) — оновити прошивку плати
         self.on_audio = None    # callback(msg) — запис з мікрофона панелі
         self.on_cfg = None      # callback(msg) — налаштування плати з панелі
+        self.on_cam = None      # callback(sec) — панель дивиться на камеру Pi
+        self.on_connect = None  # callback() — щойно під'єдналися до хаба
         self.watch_until = 0    # до коли слати панелі рівень звуку плат (поки відкрита вкладка «Голос»)
         self.on_record = None   # callback(msg) — записати кілька секунд з плати для перевірки
         self.stt = "vosk"
@@ -86,6 +90,8 @@ class HubLink:
                         log.info("хаб на зв'язку")
                         await self.send({"t": "voice_get"}, wait=False)
                         await self.heartbeat()
+                        if self.on_connect:           # хаб перезапускався — заново показати підключені плати
+                            await self.on_connect()
                         async for m in ws:
                             if m.type == aiohttp.WSMsgType.TEXT and m.data != "pong":
                                 try:
@@ -120,6 +126,8 @@ class HubLink:
             asyncio.get_event_loop().create_task(self.on_audio(m))
         elif t == "voice_record" and self.on_record:
             asyncio.get_event_loop().create_task(self.on_record(m))
+        elif t == "cam_watch" and self.on_cam:
+            self.on_cam(float(m.get("sec") or 30))
         elif t == "voice_watch":
             self.watch_until = time.time() + min(60, float(m.get("sec") or 30))
         elif t == "voice_cfg" and self.on_cfg:
@@ -473,6 +481,22 @@ class Session:
                                 ", відкинуто %.1f с звуку — Pi не встигає" % self.dropped if self.dropped else "")
                 stat_t, stat_audio, self.busy, self.dropped = time.monotonic(), 0.0, 0.0, 0.0
 
+    def sat_event(self):
+        """Що хаб показує про цю плату в «Стані» (шлеться при підключенні й після перезапуску хаба)."""
+        j = self.info
+        st = self.svc.seen.get(j.get("id")) or {"connects": 1, "reboots": 0}
+        return {"kind": "sat", "id": j.get("id"), "name": self.name, "ip": j.get("ip"),
+                "board": j.get("board") or "esp32s3", "led_pin": j.get("led_pin"), "led_count": j.get("led_count"),
+                "bright": j.get("bright"), "gain": j.get("gain"), "reconnects": max(0, st["connects"] - 1),
+                "reboots": st["reboots"], "drop": j.get("drop") or "", "fw": j.get("fw"), "online": True}
+
+    def enqueue(self, data):
+        # Pi не встигає: у спокої тримаємо не більше ~2 с (потрібне лише свіже), під час команди — ~13 с
+        limit = 60 if self.state == self.IDLE and self.recording is None else 400
+        while self.q.qsize() > limit:
+            self.dropped += len(self.q.get_nowait()) / 2 / RATE
+        self.q.put_nowait(data)
+
     async def run(self):
         peer = self.writer.get_extra_info("peername") or ("?",)
         self.q = asyncio.Queue()
@@ -486,11 +510,7 @@ class Session:
                     data = adpcm.decode(data)
                     kind = b"A"
                 if kind == b"A":
-                    # Pi не встигає: у спокої тримаємо не більше ~2 с (потрібне лише свіже), під час команди — ~13 с
-                    limit = 60 if self.state == self.IDLE and self.recording is None else 400
-                    while self.q.qsize() > limit:
-                        self.dropped += len(self.q.get_nowait()) / 2 / RATE
-                    self.q.put_nowait(data)
+                    self.enqueue(data)
                 elif kind == b"J":
                     j = json.loads(data.decode("utf-8", "replace"))
                     if "id" in j:
@@ -511,12 +531,7 @@ class Session:
                                 st["reboots"] += 1    # плата сама стартувала заново (живлення, збій)
                         st["up"] = j.get("up")
                         log.info("підключилась плата %s (%s, прошивка %s)", self.name, peer[0], j.get("fw"))
-                        await self.svc.hub.event({"kind": "sat", "id": j.get("id"), "name": self.name, "ip": peer[0],
-                                                  "board": j.get("board") or "esp32s3",
-                                                  "led_pin": j.get("led_pin"), "led_count": j.get("led_count"),
-                                                  "bright": j.get("bright"), "gain": j.get("gain"),
-                                                  "reconnects": st["connects"] - 1, "reboots": st["reboots"],
-                                                  "drop": j.get("drop") or "", "fw": j.get("fw"), "online": True})
+                        await self.svc.hub.event(self.sat_event())
                         self.led_now = None
                         await self.led("idle" if self.svc.hub.connected else "nohub")
                         # плата з 1.0.88 і новіше переходить на стиснений звук лише після цього рядка
@@ -563,6 +578,170 @@ class Session:
             self.writer.close()
 
 
+class LocalWriter:
+    """«З'єднання» мікрофона самої Pi: рядки для світлодіода йдуть на світлодіод Pi (якщо підключено)."""
+
+    def __init__(self, led=None):
+        self.led = led
+        self.closed = False
+
+    def write(self, data):
+        if not self.led:
+            return
+        for line in data.decode("utf-8", "replace").splitlines():
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if "led" in j:
+                self.led(j["led"])
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def get_extra_info(self, key, default=None):
+        return ("127.0.0.1", 0)
+
+
+def find_capture():
+    """(ALSA-пристрій, назва) мікрофона, вставленого в Pi: USB-мікрофон, вебкамера, USB-звукова карта."""
+    import re
+    import subprocess
+    try:
+        out = subprocess.run(["arecord", "-l"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    for num, cid, cname, dev in re.findall(r"card (\d+): (\S+) \[([^\]]*)\], device (\d+):", out):
+        return "plughw:CARD=%s,DEV=%s" % (cid, dev), cname.strip()
+    return None
+
+
+class LocalSession(Session):
+    """Мікрофон самої Pi як ще одне «вухо»: те саме «Джарвіс», команди, перевірка звуку, рівень."""
+
+    def __init__(self, svc, cmd, card):
+        super().__init__(svc, None, LocalWriter(svc.pi_led))
+        self.cmd = cmd
+        self.info = {"id": "pi-mic", "name": "Мікрофон Pi" + (" (%s)" % card if card else ""), "fw": VERSION,
+                     "board": "pi", "ip": "127.0.0.1"}
+
+    async def run(self):
+        loop = asyncio.get_event_loop()
+        self.q = asyncio.Queue()
+        worker = loop.create_task(self.process())
+        proc = await asyncio.create_subprocess_exec(*self.cmd, stdout=asyncio.subprocess.PIPE,
+                                                    stderr=asyncio.subprocess.DEVNULL)
+        log.info("мікрофон Pi: %s", self.name)
+        await self.svc.hub.event(self.sat_event())
+        await self.led("idle" if self.svc.hub.connected else "nohub")
+        rest = b""
+        try:
+            while True:
+                data = await proc.stdout.read(4096)
+                if not data:
+                    break
+                data = rest + data
+                n = len(data) // 1024 * 1024
+                rest = data[n:]
+                for i in range(0, n, 1024):
+                    self.enqueue(data[i:i + 1024])
+        finally:
+            worker.cancel()
+            if proc.returncode is None:
+                proc.kill()
+            log.info("мікрофон Pi відключено")
+            await self.svc.hub.event({"kind": "sat", "id": "pi-mic", "name": self.name, "ip": "127.0.0.1",
+                                      "board": "pi", "online": False})
+
+
+class Camera:
+    """USB-камера Pi: поки панель дивиться (cam_watch), ffmpeg дає 2 кадри JPEG на секунду."""
+
+    def __init__(self, svc):
+        self.svc = svc
+        self.until = 0
+        self.task = None
+
+    def device(self):
+        import glob
+        import subprocess
+        want = self.svc.cfg.get("camera", "auto")
+        if want not in ("auto", "", None):
+            return want
+        try:     # вебкамера дає кілька /dev/video*; потрібен перший пристрій кожної камери
+            out = subprocess.run(["v4l2-ctl", "--list-devices"], capture_output=True, text=True, timeout=5).stdout
+            for block in out.split("\n\n"):
+                lines = [l.strip() for l in block.splitlines()]
+                if lines and "bcm2835" not in lines[0] and "rpi" not in lines[0].lower():
+                    vids = [l for l in lines[1:] if l.startswith("/dev/video")]
+                    if vids:
+                        return vids[0]
+        except Exception:
+            pass
+        vids = sorted(glob.glob("/dev/video*"))
+        return vids[0] if vids else None
+
+    def watch(self, sec):
+        if self.svc.cfg.get("camera") == "off":
+            return
+        self.until = time.time() + min(60, sec)
+        if self.task is None or self.task.done():
+            self.task = asyncio.get_event_loop().create_task(self.run())
+
+    async def run(self):
+        cmd = self.svc.cfg.get("camera_cmd")       # для тестів — підставна «камера»
+        if not cmd:
+            dev = self.device()
+            if not dev:
+                await self.svc.hub.event({"kind": "cam", "error": "камеру не знайдено — встав USB-камеру в Pi"})
+                return
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2", "-video_size", "640x480", "-i", dev,
+                   "-vf", "fps=2", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.PIPE)
+        except FileNotFoundError:
+            await self.svc.hub.event({"kind": "cam", "error": "немає ffmpeg — онови хаб, він доставить"})
+            return
+        import base64
+        buf, last, frames = b"", 0.0, 0
+        try:
+            while time.time() < self.until:
+                try:
+                    data = await asyncio.wait_for(proc.stdout.read(65536), 8)
+                except asyncio.TimeoutError:
+                    data = None
+                if not data:
+                    err = b""
+                    if proc.returncode is not None or not data:
+                        try:
+                            err = await asyncio.wait_for(proc.stderr.read(400), 1)
+                        except Exception:
+                            pass
+                    if not frames:
+                        await self.svc.hub.event({"kind": "cam", "error": "камера не віддає картинку: %s"
+                                                  % (err.decode("utf-8", "replace").strip() or "немає кадрів")})
+                    break
+                buf += data
+                while True:
+                    a = buf.find(b"\xff\xd8")
+                    b = buf.find(b"\xff\xd9", a + 2) if a >= 0 else -1
+                    if a < 0 or b < 0:
+                        buf = buf[a:] if a >= 0 else b""
+                        break
+                    jpg, buf = buf[a:b + 2], buf[b + 2:]
+                    frames += 1
+                    if time.monotonic() - last >= 0.45:
+                        last = time.monotonic()
+                        await self.svc.hub.event({"kind": "cam", "jpg": base64.b64encode(jpg).decode()})
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+
+
 class Service:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -572,12 +751,16 @@ class Service:
         self.hub.on_audio = self.panel_audio
         self.hub.on_cfg = self.board_cfg
         self.hub.on_record = self.record_start
+        self.hub.on_cam = lambda sec: self.camera.watch(sec)
+        self.hub.on_connect = self.announce
         self.engines = Engines(cfg)
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
         from concurrent.futures import ThreadPoolExecutor
         self.pool = ThreadPoolExecutor(1)
         self.vosk_pool = ThreadPoolExecutor(4)   # розпізнавання потоку плат — не в циклі подій
         self.sessions = set()
+        self.pi_led = None      # світлодіод самої Pi (поки не підключено)
+        self.camera = Camera(self)
         self.seen = {}          # id плати -> {"connects", "reboots", "up"}: скільки разів підключалась і перезапускалась
 
     async def test_phrase(self, text):
@@ -728,6 +911,40 @@ class Service:
         finally:
             self.sessions.discard(s)
 
+    async def announce(self):
+        """Після (пере)під'єднання до хаба: хаб тримає список плат у пам'яті, тож після його перезапуску
+        плати, які весь час були підключені до сервісу, інакше зникли б з «Стану»."""
+        for s in list(self.sessions):
+            if s.info.get("id") and not s.replaced:
+                await self.hub.event(s.sat_event())
+
+    async def local_mic_loop(self):
+        """Мікрофон, вставлений у саму Pi: підхоплюється сам (і після перепідключення USB)."""
+        said = False
+        while True:
+            want = self.cfg.get("local_mic", "auto")
+            cmd = self.cfg.get("local_mic_cmd")          # для тестів — підставний «мікрофон»
+            card = ""
+            if not cmd and want != "off":
+                found = find_capture() if want == "auto" else (want, want)
+                if found:
+                    dev, card = found
+                    cmd = ["arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"]
+                elif not said:
+                    log.info("мікрофона в Pi немає (USB-мікрофон, вебкамера чи USB-звукова карта підхопляться самі)")
+                    said = True
+            if cmd and want != "off":
+                said = False
+                s = LocalSession(self, cmd, card)
+                self.sessions.add(s)
+                try:
+                    await s.run()
+                except Exception as e:
+                    log.warning("мікрофон Pi: %s", e)
+                finally:
+                    self.sessions.discard(s)
+            await asyncio.sleep(10)
+
     async def level_loop(self):
         """Рівень звуку плат для панелі — 4 рази на секунду, лише поки її вкладка «Голос» відкрита."""
         while True:
@@ -765,6 +982,7 @@ class Service:
         loop.create_task(self.watch_hub())
         loop.create_task(self.hub.beat_loop())
         loop.create_task(self.level_loop())
+        loop.create_task(self.local_mic_loop())
         server = await asyncio.start_server(self.client, "0.0.0.0", int(self.cfg["port"]))
         log.info("голосовий сервіс слухає :%d", self.cfg["port"])
         async with server:
