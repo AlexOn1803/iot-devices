@@ -345,11 +345,13 @@ class Admin:
             pass   # плата перезавантажується й рве з'єднання
         return {}
 
-    async def release_versions(self):
-        """version.json з релізу каналу: {"fw", "voice", …}; кеш на 10 хв."""
+    async def release_versions(self, fresh=False):
+        """version.json з релізу каналу: {"fw", "voice", …}; кеш на 10 хв (fresh — не старіший за хвилину)."""
+        if os.environ.get("IOTHUB_RELEASE_VERSIONS") is not None:      # для тестів (без мережі)
+            return json.loads(os.environ["IOTHUB_RELEASE_VERSIONS"] or "{}")
         ch = self.data.get("channel", "beta")
         c = getattr(self, "_ver_cache", None)
-        if c and c[0] == ch and time.time() - c[1] < 600:
+        if c and c[0] == ch and time.time() - c[1] < (60 if fresh else 600):
             return c[2]
         url = "https://github.com/%s/releases/download/%s/version.json" % (REPO, ch)
         try:
@@ -500,7 +502,8 @@ class Admin:
     CHIP_BOARD = {"ESP32-C3": "esp32c3", "ESP32-S3": "esp32s3", "ESP32-S2": "esp32s2", "ESP32": "esp32", "ESP8266": "esp8266"}
 
     async def fw_file(self, board, part="full"):
-        """Прошивка з GitHub, кешується на Pi на годину.
+        """Прошивка з GitHub, кешується на Pi окремо для кожної версії з релізу (раніше кеш на годину
+        без версії віддавав стару прошивку після нової збірки — плата «оновлювалась» на ту саму версію).
         board — плата універсальної прошивки (esp32c3…) або «voice-esp32s3» / «voice-esp32c3» (плата-«вухо»);
         part — full (з завантажувачем, для USB з адреси 0x0) або ota (лише програма, для оновлення по Wi-Fi)."""
         if board not in ("esp32c3", "esp32", "esp32s3", "esp32s2", "esp8266", "esp01", "voice-esp32s3", "voice-esp32c3"):
@@ -509,8 +512,11 @@ class Admin:
             raise ValueError("Невідомий файл прошивки: %s" % part)
         ch = self.data.get("channel", "beta")
         os.makedirs(self.FW_DIR, exist_ok=True)
-        path = os.path.join(self.FW_DIR, "%s-%s-%s.bin" % (ch, board, part))
-        if os.path.exists(path) and time.time() - os.path.getmtime(path) < 3600:
+        ver = str((await self.release_versions(fresh=True)).get("voice" if board.startswith("voice-") else "fw") or "")
+        ver = re.sub(r"[^0-9A-Za-z._-]", "", ver)
+        base = "%s-%s-%s" % (ch, board, part)
+        path = os.path.join(self.FW_DIR, base + ("-" + ver if ver else "") + ".bin")
+        if os.path.exists(path) and (ver or time.time() - os.path.getmtime(path) < 3600):
             return path
         asset = ("%s-%s.bin" if board.startswith("voice-") else "iot-%s-%s.bin") % (board, part)
         url = "https://github.com/%s/releases/download/%s/%s" % (REPO, ch, asset)
@@ -521,9 +527,17 @@ class Admin:
                 blob = await r.read()
         if len(blob) < 100000 or blob[0] != 0xE9:
             raise IOError("Завантажено не прошивку")
+        if ver and ver.encode() not in blob:
+            raise IOError("GitHub ще віддає попередню збірку замість %s — спробуй за кілька хвилин" % ver)
         with open(path + ".tmp", "wb") as f:
             f.write(blob)
         os.replace(path + ".tmp", path)
+        for f in os.listdir(self.FW_DIR):          # старі версії цього ж файлу більше не потрібні
+            if f.startswith(base) and f.endswith(".bin") and os.path.join(self.FW_DIR, f) != path:
+                try:
+                    os.remove(os.path.join(self.FW_DIR, f))
+                except OSError:
+                    pass
         return path
 
     async def on_fw_get(self, msg):

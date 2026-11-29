@@ -83,7 +83,8 @@ async def main():
     d = tempfile.mkdtemp()
     json.dump({"token": "a" * 32, "pin": "111111"}, open(d + "/config.json", "w"))
     hub = subprocess.Popen([sys.executable, os.path.join(ROOT, "hub/iothub.py")],
-                           env=dict(os.environ, IOTHUB_CONFIG=d + "/config.json", IOTHUB_PORT="17820"), stderr=subprocess.DEVNULL)
+                           env=dict(os.environ, IOTHUB_CONFIG=d + "/config.json", IOTHUB_PORT="17820",
+                                    IOTHUB_RELEASE_VERSIONS='{"voice": "7.7.7"}'), stderr=subprocess.DEVNULL)
     await asyncio.sleep(2)
     try:
         async with aiohttp.ClientSession() as s:
@@ -377,7 +378,9 @@ async def main():
                         import hashlib
                         fw_dir = os.path.join(ROOT, "hub", "fw")
                         os.makedirs(fw_dir, exist_ok=True)
-                        fw_path = os.path.join(fw_dir, "beta-voice-esp32c3-ota.bin")
+                        fw_path = os.path.join(fw_dir, "beta-voice-esp32c3-ota-7.7.7.bin")   # кеш хаба — за версією з релізу
+                        stale = os.path.join(fw_dir, "beta-voice-esp32c3-ota.bin")          # старий кеш без версії
+                        open(stale, "wb").write(b"\xE9" + b"OLD" * 50000)
                         blob = b"\xE9" + os.urandom(300 * 1024)
                         open(fw_path, "wb").write(blob)
                         r, w = await asyncio.open_connection("127.0.0.1", 17830)
@@ -439,6 +442,8 @@ async def main():
                               and a["log"][0]["text"] == "оновлення прошивки" and a["log"][0]["ok"])
                         w.close()
                         os.remove(fw_path)
+                        if os.path.exists(stale):
+                            os.remove(stale)
                     finally:
                         vproc.terminate()
     finally:
