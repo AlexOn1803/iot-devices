@@ -40,6 +40,8 @@ DEFAULTS = {
     "gate": True,             # не ганяти Vosk по тиші (економить процесор Pi)
     "local_mic": "auto",      # мікрофон, вставлений у саму Pi (USB, вебкамера, USB-звукова карта): auto / off / ALSA-пристрій
     "camera": "auto",         # USB-камера Pi для перегляду в панелі: auto / off / /dev/videoN
+    # три світлодіоди в Pi (через резистори 220–330 Ом на GND) — індикація мікрофона Pi; "off" — немає
+    "pi_led": {"red": 22, "green": 23, "blue": 24},
 }
 
 
@@ -578,6 +580,67 @@ class Session:
             self.writer.close()
 
 
+class PiLed:
+    """Три окремі світлодіоди в Pi (червоний, зелений, синій) — та сама індикація, що й на платі-«вусі»:
+    синій — слухаю, синій блимає — виконую, зелений — готово, червоний ×3 — не зрозумів,
+    короткий червоний раз на 3 с — немає хаба. Керування — утилітою pinctrl (є в Raspberry Pi OS)."""
+
+    def __init__(self, pins, setter=None):
+        self.pins = {"r": int(pins["red"]), "g": int(pins["green"]), "b": int(pins["blue"])}
+        self.setter = setter or self.pinctrl
+        self.mode, self.since = "idle", time.monotonic()
+        self.state = {}
+        self.task = None
+
+    def __call__(self, mode):
+        if mode == self.mode and mode not in ("ok", "err"):
+            return
+        self.mode, self.since = mode, time.monotonic()
+        if self.task is None or self.task.done():
+            self.task = asyncio.get_event_loop().create_task(self.loop())
+
+    @staticmethod
+    async def pinctrl(pin, on):
+        p = await asyncio.create_subprocess_exec("pinctrl", "set", str(pin), "op", "dh" if on else "dl",
+                                                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await p.wait()
+
+    async def put(self, r, g, b):
+        for k, v in (("r", r), ("g", g), ("b", b)):
+            v = bool(v)
+            if self.state.get(k) != v:
+                self.state[k] = v
+                try:
+                    await self.setter(self.pins[k], v)
+                except Exception as e:
+                    log.warning("світлодіод Pi (GPIO%d): %s", self.pins[k], e)
+
+    async def loop(self):
+        while True:
+            t, m = time.monotonic() - self.since, self.mode
+            if m == "listen":
+                await self.put(0, 0, 1)
+            elif m == "busy":
+                await self.put(0, 0, int(t * 4) % 2 == 0)
+            elif m == "ok":
+                if t >= 0.7:
+                    self.mode = "idle"
+                    continue
+                await self.put(0, 1, 0)
+            elif m == "err":
+                if t >= 1.2:
+                    self.mode = "idle"
+                    continue
+                await self.put(int(t / 0.2) % 2 == 0, 0, 0)
+            elif m == "nohub":
+                await self.put(t % 3 < 0.12, 0, 0)
+            else:
+                await self.put(0, 0, 0)
+                if m == "idle":
+                    return                    # нічого не світиться — цикл не потрібен до наступної зміни
+            await asyncio.sleep(0.05)
+
+
 class LocalWriter:
     """«З'єднання» мікрофона самої Pi: рядки для світлодіода йдуть на світлодіод Pi (якщо підключено)."""
 
@@ -759,7 +822,10 @@ class Service:
         self.pool = ThreadPoolExecutor(1)
         self.vosk_pool = ThreadPoolExecutor(4)   # розпізнавання потоку плат — не в циклі подій
         self.sessions = set()
-        self.pi_led = None      # світлодіод самої Pi (поки не підключено)
+        pins = cfg.get("pi_led")
+        import shutil
+        # світлодіоди самої Pi — якщо задані піни і є pinctrl (Raspberry Pi OS); у тестах — підставні
+        self.pi_led = PiLed(pins) if isinstance(pins, dict) and shutil.which("pinctrl") else None
         self.camera = Camera(self)
         self.seen = {}          # id плати -> {"connects", "reboots", "up"}: скільки разів підключалась і перезапускалась
 

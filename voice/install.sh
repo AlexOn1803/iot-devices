@@ -70,8 +70,8 @@ Wants=network-online.target
 
 [Service]
 User=iothub
-# мікрофон (audio) і камера (video), вставлені в саму Pi
-SupplementaryGroups=audio video
+# мікрофон (audio), камера (video), вставлені в саму Pi, і світлодіоди на GPIO 22/23/24 (gpio)
+SupplementaryGroups=audio video gpio
 Environment=IOT_VOICE_CONFIG=$CONF
 Environment=HF_HOME=$DIR/hf
 Environment=HF_HUB_OFFLINE=1
