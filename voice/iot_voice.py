@@ -256,6 +256,7 @@ class Session:
         self.led_now = None
         self.ota = False
         self.pending_cfg = None
+        self.replaced = False                         # плата підключилась заново — це з'єднання застаріле
         self.level = 0
 
     @property
@@ -495,6 +496,12 @@ class Session:
                     if "id" in j:
                         self.info = j
                         self.info["ip"] = peer[0]
+                        # плата перепідключилась (перезапуск, обрив Wi-Fi): старе з'єднання вже мертве, але ще
+                        # чекало б 15 с і потім оголосило б її «відключеною» — закриваємо його одразу й мовчки
+                        for old in list(self.svc.sessions):
+                            if old is not self and old.info.get("id") == j["id"]:
+                                old.replaced = True
+                                old.writer.close()
                         st = self.svc.seen.setdefault(j["id"], {"connects": 0, "reboots": 0, "up": None})
                         st["connects"] += 1
                         if st["up"] is not None and isinstance(j.get("up"), int) and j["up"] < 120 and st["connects"] > 1:
@@ -547,7 +554,10 @@ class Session:
             log.warning("плата %s: %s", self.name, e)
         finally:
             worker.cancel()
-            if self.info.get("id"):       # з'єднання, що так і не назвалося (сканер портів тощо), — не плата
+            alive = any(o is not self and o.info.get("id") == self.info.get("id") for o in self.svc.sessions)
+            if self.replaced or alive:
+                pass                      # на місці цього з'єднання вже нове — плата на зв'язку
+            elif self.info.get("id"):     # з'єднання, що так і не назвалося (сканер портів тощо), — не плата
                 log.info("плата %s відключилась", self.name)
                 await self.svc.hub.event({"kind": "sat", "id": self.info.get("id"), "name": self.name, "ip": peer[0], "online": False})
             self.writer.close()

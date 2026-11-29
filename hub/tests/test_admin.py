@@ -320,6 +320,34 @@ async def main():
                         check("голос: перевірка показує втрачений платою звук (%s мс)" % (done or {}).get("lost_ms"),
                               done and done.get("lost_ms") == 120 and abs(done.get("alt_db", 99)) < 3 and done.get("zero_pct", 99) < 10)
 
+                        # плата перезапустилась і підключилась знову, а старе з'єднання «висить» (без FIN)
+                        import struct as _st3
+
+                        async def hello2(id_):
+                            r7, w7 = await asyncio.open_connection("127.0.0.1", 17830)
+                            hb = json.dumps({"id": id_, "name": "Дубль", "fw": "1"}).encode()
+                            w7.write(b"J" + _st3.pack("<H", len(hb)) + hb)
+                            await w7.drain()
+                            return r7, w7
+                        rA, wA = await hello2("dup1")
+                        await asyncio.sleep(0.8)
+                        rB, wB = await hello2("dup1")
+                        await asyncio.sleep(0.8)
+                        try:
+                            old_closed = (await asyncio.wait_for(rA.read(), 5)) is not None   # сервіс закрив старе
+                        except asyncio.TimeoutError:
+                            old_closed = False
+                        await asyncio.sleep(0.5)
+                        a = await call("voice_get")
+                        dup = next((x for x in a.get("sats", []) if x.get("id") == "dup1"), {})
+                        check("голос: старе з'єднання перепідключеної плати закрито, а плата — «на зв'язку»",
+                              old_closed and dup.get("online") is True)
+                        wB.close()
+                        await asyncio.sleep(0.8)
+                        a = await call("voice_get")
+                        dup = next((x for x in a.get("sats", []) if x.get("id") == "dup1"), {})
+                        check("голос: коли плата справді відключилась — «відключилась»", dup.get("online") is False)
+
                         # лічильники: перепідключення (з причиною) і перезапуски плати
                         import struct as _st
 
