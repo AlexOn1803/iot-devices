@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>IoT Хаб</title>
+<title>Хаб</title>
 <style>
   :root {
     --bg: #0f1115; --card: #1a1d24; --card2: #222632; --line: #2b303c; --text: #eef0f4; --sub: #9aa1ad;
@@ -43,6 +43,11 @@
   .page { padding: 4px 16px 40px; max-width: 900px; }
   .card { background: var(--card); border-radius: var(--radius); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
   .grid .card { min-height: 120px; }
+  /* картки, що згортаються натисканням на заголовок (стан пам'ятає браузер) */
+  .card > h3.fold { cursor: pointer; user-select: none; margin: 0; }
+  .card > h3.fold::after { content: "▾"; float: right; color: var(--sub); font-weight: 400; }
+  .card.folded > h3.fold::after { content: "▸"; }
+  .card.folded > *:not(h3.fold) { display: none !important; }
   .card.on { outline: 2px solid color-mix(in srgb, var(--on) 55%, transparent); }
   .card.bat { outline: 2px solid #ff5a5a; background: color-mix(in srgb, #ff5a5a 14%, var(--card)); }
   .card.grid { outline: 2px solid #4f8cff; background: color-mix(in srgb, #4f8cff 12%, var(--card)); }
@@ -91,7 +96,7 @@
 </head>
 <body>
 <div id="login">
-  <h2>IoT Хаб</h2>
+  <h2>Хаб</h2>
   <p class="pill">Введи PIN-код хаба (його показала команда встановлення, або виконай на Pi: <code>sudo iot-hub-pin</code>)</p>
   <input id="pin" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
   <button id="loginBtn" class="primary">Увійти</button>
@@ -99,7 +104,7 @@
 </div>
 <div id="app" style="display:none">
   <header>
-    <h1 id="title">IoT Хаб</h1>
+    <h1 id="title">Хаб</h1>
     <span style="display:flex;align-items:center;gap:10px;flex-wrap:nowrap">
       <span class="pill" id="hubTemp" title="Температура процесора Raspberry Pi" style="display:none"></span>
       <button class="mic" id="micBtn" title="Сказати команду" aria-label="Сказати команду голосом" onclick="micToggle()"></button>
@@ -144,7 +149,7 @@ function connect() {
   ws.onmessage = (e) => {
     if (e.data === "pong") return;
     const m = JSON.parse(e.data);
-    if (m.t === "hello") { devices = m.devices || []; dash = m.dash || {}; $("title").textContent = m.name ? "IoT Хаб · " + m.name : "IoT Хаб"; if (!admin) loadAdmin(); softRender(); }
+    if (m.t === "hello") { devices = m.devices || []; dash = m.dash || {}; hubTitle = m.title || "Хаб"; $("title").textContent = hubTitle; document.title = hubTitle; if (!admin) loadAdmin(); softRender(); }
     else if (m.t === "snapshot") { states = m.states || {}; softRender(); }
     else if (m.t === "state") { states[m.key] = m.state; busy.delete(m.key); refreshLive(m.key); }
     else if (m.t === "rules") { rules = m.rules || []; armed = m.armed || []; rstatus = m.status || {}; if (view.tab === "rules" && !view.rule) softRender(); }
@@ -210,6 +215,23 @@ function softRender() {
 }
 document.addEventListener("focusout", () => setTimeout(() => { if (softRender.later && !/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || "")) { softRender.later = false; render(); } }, 300));
 
+let hubTitle = "Хаб";
+// згортання карток: натиснув на заголовок — сховалось усе, крім нього; пам'ятається для кожної вкладки
+const folded = new Set(JSON.parse(localStorage.getItem("folded") || "[]"));
+function foldCards() {
+  document.querySelectorAll("#view .card").forEach((c) => {
+    const h = c.firstElementChild;
+    if (!h || h.tagName !== "H3") return;
+    const key = view.tab + ":" + h.textContent.trim();
+    h.classList.add("fold");
+    c.classList.toggle("folded", folded.has(key));
+    h.onclick = () => {
+      folded.has(key) ? folded.delete(key) : folded.add(key);
+      localStorage.setItem("folded", JSON.stringify([...folded]));
+      c.classList.toggle("folded", folded.has(key));
+    };
+  });
+}
 function showLogin() { $("app").style.display = "none"; $("login").style.display = "block"; $("pin").focus(); }
 $("loginBtn").onclick = async () => {
   const r = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin: $("pin").value }) });
@@ -302,6 +324,7 @@ function render() {
   else if (view.tab === "voice") v.innerHTML = voiceView();
   else v.innerHTML = settingsView();
   if (view.tab === "dev" && !view.key) realDevices().forEach((d) => renderCard(d.key));
+  foldCards();
 }
 function refreshLive(key) {
   if (view.tab === "dev" && !view.key) { renderCard(key); return; }
@@ -1186,6 +1209,7 @@ function settingsView() {
     <div class="card"><h3>Raspberry Pi</h3>
       <div class="muted">${esc(h.name || "")} · хаб ${esc(h.version || "")} · удома: <code>http://${esc(h.lan || "?")}:8380</code> · працює ${up} · процесор ${h.cpuTemp != null ? h.cpuTemp + " °C" : "—"} · MQTT для плат: ${h.mqtt == null ? "не налаштовано" : h.mqtt ? "працює" : "не підключено"}</div>
       <div class="muted">Поза домом: ${h.relay ? `<code>${esc(h.relay)}</code>` : "не налаштовано"}</div>
+      <div class="row"><label class="f" style="max-width:260px">Назва в шапці<input id="hubTitleIn" maxlength="40" placeholder="Хаб" value="${esc(hubTitle === "Хаб" ? "" : hubTitle)}"></label><button onclick="act(this,()=>call('title_set',{title:$('hubTitleIn').value}),'Збережено')">Зберегти</button></div>
       <div class="row"><label class="f" style="max-width:200px">Новий PIN (6 цифр)<input id="newPin" inputmode="numeric" maxlength="6"></label><button onclick="act(this,()=>call('pin_set',{pin:$('newPin').value}),'PIN змінено')">Змінити PIN</button></div>
       <div class="row"><label class="f" style="max-width:260px">Прошивки плат брати з<select id="chan" onchange="act(null,()=>call('channel_set',{channel:this.value}),'Збережено')"><option value="beta" ${h.channel !== "latest" ? "selected" : ""}>бета (нове першим)</option><option value="latest" ${h.channel === "latest" ? "selected" : ""}>стабільна</option></select></label></div>
       <div class="muted">Сповіщення від правил показуються тут, у панелі.</div></div>

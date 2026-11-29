@@ -816,7 +816,8 @@ class Hub:
             pass
 
     def hello(self):
-        return {"t": "hello", "name": self.cfg.name, "version": VERSION, "keys": sorted(self.states),
+        return {"t": "hello", "name": self.cfg.name, "title": self.cfg.data.get("title") or "",
+                "version": VERSION, "keys": sorted(self.states),
                 "lan": lan_ip(), "port": PORT, "devices": self.devices_meta(), "dash": self.cfg.data.get("dash") or {}}
 
     def rules_msg(self):

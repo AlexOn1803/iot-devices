@@ -473,6 +473,13 @@ class Admin:
         await self.hub.send_panel_auth()
         return {}
 
+    async def on_title_set(self, msg):
+        """Назва в шапці панелі (порожньо — «Хаб»)."""
+        self.data["title"] = str(msg.get("title") or "").strip()[:40]
+        self.hub.cfg.save()
+        self.hub.broadcast(self.hub.hello())
+        return {}
+
     async def on_channel_set(self, msg):
         ch = msg.get("channel")
         if ch not in ("beta", "latest"):
