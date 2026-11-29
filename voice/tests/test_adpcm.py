@@ -39,5 +39,14 @@ check("порожній/битий кадр не валить сервіс", adp
 loud = adpcm.decode(adpcm.Encoder().encode(struct.pack("<4h", 32767, -32768, 32767, -32768)))
 check("гучний сигнал розпаковується без переповнення", len(loud) == 8 and max(map(abs, struct.unpack("<4h", loud))) <= 32768)
 
+# інсталятор має копіювати на Pi всі модулі, які імпортує сервіс (інакше iot-voice не запуститься)
+import re  # noqa: E402
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+src = open(os.path.join(here, "iot_voice.py"), encoding="utf-8").read()
+local = {m + ".py" for m in re.findall(r"^import (\w+)", src, re.M) if os.path.exists(os.path.join(here, m + ".py"))}
+inst = open(os.path.join(here, "install.sh"), encoding="utf-8").read()
+copied = set(re.search(r"for f in ([^;]+); do", inst).group(1).split())
+check("install.sh копіює всі модулі сервісу (%s)" % ", ".join(sorted(local)), local and local <= copied)
+
 print("\nALL OK" if ok else "\nFAILED")
 sys.exit(0 if ok else 1)

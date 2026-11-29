@@ -20,7 +20,7 @@ if ! id iothub >/dev/null 2>&1; then echo "Спершу встанови хаб 
 
 say "Файли сервісу"
 mkdir -p "$DIR/models" "$DIR/hf"
-for f in iot_voice.py intents.py; do curl -fsSL "$RAW/voice/$f" -o "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"; done
+for f in iot_voice.py intents.py adpcm.py; do curl -fsSL "$RAW/voice/$f" -o "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"; done
 
 if [ "${IOT_VOICE_QUICK:-0}" != "1" ]; then
   say "Пакети (кілька хвилин)"
