@@ -90,6 +90,8 @@ async def main():
             async with s.ws_connect("http://127.0.0.1:17820/ws?token=" + "a" * 32) as ws:
                 n = [100]
 
+                levels = []           # рівень мікрофона плат, що хаб розсилає панелям
+
                 async def call(t, **kw):
                     n[0] += 1
                     await ws.send_str(json.dumps(dict(t=t, id=n[0], **kw)))
@@ -99,6 +101,8 @@ async def main():
                         if m.type != aiohttp.WSMsgType.TEXT:
                             continue
                         j = json.loads(m.data)
+                        if j.get("t") == "voice_level":
+                            levels.append(j.get("levels") or {})
                         if j.get("t") == "ack" and j.get("id") == n[0]:
                             return j
                     return {}
@@ -216,6 +220,15 @@ async def main():
                       and a["sats"][0]["online"] and a["log"][0]["text"] == "увімкни світло")
                 a = await call("voice_test", text="увімкни світло")
                 check("голос: перевірка фрази передається сервісу", a.get("ok"))
+                await call("voice_event", event={"kind": "sat", "name": "плата", "ip": "10.0.0.9", "online": False})
+                a = await call("voice_get")
+                check("голос: з'єднання без id (сканер портів) не з'являється як плата", [x["id"] for x in a["sats"]] == ["s3"])
+                await call("voice_event", event={"kind": "sat", "id": "old", "name": "Стара", "online": False})
+                a1 = await call("voice_sat_forget", sat="s3")
+                a2 = await call("voice_sat_forget", sat="old")
+                a = await call("voice_get")
+                check("голос: відключену плату можна прибрати, а ту, що на зв'язку, — ні",
+                      not a1.get("ok") and a2.get("ok") and [x["id"] for x in a["sats"]] == ["s3"])
                 a = await call("voice_ota", sat="nope")
                 check("голос: оновлення плати, якої немає, — зрозуміла помилка", not a.get("ok") and "зв'язку" in a.get("error", ""))
                 a = await call("fw_get", board="voice-esp32c3", part="nope")
@@ -251,6 +264,13 @@ async def main():
                                 leds.append(json.loads(ln)["led"])
                         rt = asyncio.get_event_loop().create_task(rd())
                         import struct, wave
+                        _, w0 = await asyncio.open_connection("127.0.0.1", 17830)   # як сканер портів
+                        w0.close()
+                        await asyncio.sleep(1)
+                        a = await call("voice_get")
+                        check("голос: голе з'єднання до iot-voice не з'являється в «Стані»",
+                              not any(x.get("name") == "плата" for x in a.get("sats", [])))
+                        await call("voice_watch")    # панель відкрила вкладку «Голос» — хочемо бачити рівень
                         h = json.dumps({"id": "s3", "name": "Вітальня", "fw": "test"}).encode()
                         w.write(b"J" + struct.pack("<H", len(h)) + h)
                         wf = wave.open(wav)
@@ -268,6 +288,9 @@ async def main():
                         got = await wait_for(lambda: BOARD["comps"][0]["on"], 20)
                         await asyncio.sleep(1)
                         check("голос: «Джарвіс, увімкни світло» увімкнуло реле плати через хаб", got)
+                        await call("voice_get")      # забрати розіслані повідомлення
+                        peak = max([lv.get("s3", 0) for lv in levels] or [0])
+                        check("голос: панель бачить рівень мікрофона плати під час фрази (%d%%)" % peak, peak >= 30)
                         check("голос: світлодіод синій → виконую → зелений", "listen" in leds and leds[-1] == "ok")
                         rt.cancel()
                         w.close()

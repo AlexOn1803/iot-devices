@@ -65,6 +65,7 @@ class HubLink:
         self.on_ota = None      # callback(msg) — оновити прошивку плати
         self.on_audio = None    # callback(msg) — запис з мікрофона панелі
         self.on_cfg = None      # callback(msg) — налаштування плати з панелі
+        self.watch_until = 0    # до коли слати панелі рівень звуку плат (поки відкрита вкладка «Голос»)
         self.stt = "vosk"
         self.started = True
 
@@ -115,6 +116,8 @@ class HubLink:
             asyncio.get_event_loop().create_task(self.on_test(m.get("text", "")))
         elif t == "voice_audio" and self.on_audio:
             asyncio.get_event_loop().create_task(self.on_audio(m))
+        elif t == "voice_watch":
+            self.watch_until = time.time() + min(60, float(m.get("sec") or 30))
         elif t == "voice_cfg" and self.on_cfg:
             asyncio.get_event_loop().create_task(self.on_cfg(m))
         elif t == "voice_ota" and self.on_ota:
@@ -244,6 +247,7 @@ class Session:
         self.led_now = None
         self.ota = False
         self.pending_cfg = None
+        self.level = 0
 
     @property
     def name(self):
@@ -288,7 +292,19 @@ class Session:
             self.noise = 0.98 * self.noise + 0.02 * max(rms, 50.0)
         return rms > self.noise * 2.5 + 80
 
+    def measure(self, pcm):
+        """Найгучніше за останні ~0.25 с, у відсотках (−60 дБ → 0 %, −10 дБ → 100 %)."""
+        x = np.frombuffer(pcm, np.int16).astype(np.float32)
+        if not len(x):
+            return
+        rms = float(np.sqrt(np.mean(x * x)))
+        db = 20 * np.log10(max(rms, 1.0) / 32768)
+        pct = int(max(0, min(100, (db + 60) * 2)))
+        self.level = max(self.level, pct)
+
     async def audio(self, pcm):
+        if self.svc.hub.watch_until > time.time():
+            self.measure(pcm)
         if self.svc.cfg.get("gate", True) and self.state == self.IDLE:
             if self.loud(pcm):
                 self.quiet = 0
@@ -461,8 +477,9 @@ class Session:
         except Exception as e:
             log.warning("плата %s: %s", self.name, e)
         finally:
-            log.info("плата %s відключилась", self.name)
-            await self.svc.hub.event({"kind": "sat", "id": self.info.get("id"), "name": self.name, "ip": peer[0], "online": False})
+            if self.info.get("id"):       # з'єднання, що так і не назвалося (сканер портів тощо), — не плата
+                log.info("плата %s відключилась", self.name)
+                await self.svc.hub.event({"kind": "sat", "id": self.info.get("id"), "name": self.name, "ip": peer[0], "online": False})
             self.writer.close()
 
 
@@ -572,6 +589,20 @@ class Service:
         finally:
             self.sessions.discard(s)
 
+    async def level_loop(self):
+        """Рівень звуку плат для панелі — 4 рази на секунду, лише поки її вкладка «Голос» відкрита."""
+        while True:
+            await asyncio.sleep(0.25)
+            if self.hub.watch_until < time.time() or not self.hub.connected:
+                continue
+            levels = {}
+            for s in list(self.sessions):
+                if s.info.get("id"):
+                    levels[s.info["id"]] = s.level
+                    s.level = 0
+            if levels:
+                await self.hub.event({"kind": "level", "levels": levels})
+
     async def watch_hub(self):
         """Плата показує, коли хаб недоступний (команди тоді не виконаються)."""
         was = None
@@ -589,6 +620,7 @@ class Service:
         loop.create_task(self.hub.run())
         loop.create_task(self.watch_hub())
         loop.create_task(self.hub.beat_loop())
+        loop.create_task(self.level_loop())
         server = await asyncio.start_server(self.client, "0.0.0.0", int(self.cfg["port"]))
         log.info("голосовий сервіс слухає :%d", self.cfg["port"])
         async with server:

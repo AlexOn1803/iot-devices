@@ -158,6 +158,7 @@ function connect() {
     else if (m.t === "flash") flashProgress(m.text, m.pct);
     else if (m.t === "voice") { if (voice && !voice.error) { voice.voice = m.voice; if (view.tab === "voice") softRender(); } }
     else if (m.t === "voice_event") onVoiceEvent(m);
+    else if (m.t === "voice_level") voiceLevels(m.levels || {});
     else if (m.t === "hub") {   // поза домом, через ретранслятор: чи на зв'язку сама Pi
       setConn(m.online, m.online ? null : "Raspberry Pi не на зв'язку");
       if (m.online) { ws.send(JSON.stringify({ t: "get" })); setTimeout(pollHubTemp, 500); }
@@ -855,6 +856,22 @@ let voice = null, voiceSkew = 0, voiceDraft = null, voiceEdit = new Set(), voice
 // піни під адресний світлодіод (як у прошивці: без мікрофона 4/5/6, USB, BOOT і пінів, від яких залежить старт плати)
 const VOICE_LED_PINS = { esp32s3: [1, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 47, 48], esp32c3: [0, 1, 3, 7, 10, 20, 21] };
 const GEAR_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>`;
+// рівень мікрофона плат: поки відкрита вкладка «Голос», сервіс шле його 4 рази на секунду
+let voiceWatchAt = 0;
+function voiceWatch() {
+  if (view.tab !== "voice" || !ws || ws.readyState !== 1) return;
+  if (Date.now() - voiceWatchAt > 20000) { voiceWatchAt = Date.now(); send({ t: "voice_watch" }); }
+}
+setInterval(voiceWatch, 5000);
+function voiceLevels(levels) {
+  for (const [id, pct] of Object.entries(levels)) {
+    const bar = document.getElementById("lv_" + id), txt = document.getElementById("lt_" + id);
+    if (!bar) continue;
+    bar.style.width = pct + "%";
+    bar.style.background = pct > 85 ? "var(--warn)" : pct > 25 ? "var(--on)" : "var(--accent)";
+    if (txt) txt.textContent = pct < 8 ? "тиша — якщо говориш, а смужка не рухається, перевір мікрофон" : pct > 85 ? "дуже гучно" : "чую";
+  }
+}
 function satCfgHtml(s) {
   const pins = VOICE_LED_PINS[s.board || "esp32s3"] || [];
   const cur = s.led_pin != null ? s.led_pin : 7;
@@ -870,6 +887,9 @@ function satCfgHtml(s) {
     <div class="muted" style="font-size:13px">Мікрофон займає GPIO4/5/6 — їх тут немає. Після зміни піна чи кількості плата перезапуститься (~5 с).</div>
     <div class="row"><button class="primary" onclick="satCfgSave('${esc(s.id)}',this)">Зберегти</button><button class="ghost" onclick="voiceSatEdit=null;$('vStat').innerHTML=voiceStatHtml()">Скасувати</button></div>
   </div>`;
+}
+async function satForget(id, btn) {
+  if (await act(btn, () => call("voice_sat_forget", { sat: id }))) { voice.sats = (voice.sats || []).filter((x) => x.id !== id); $("vStat").innerHTML = voiceStatHtml(); }
 }
 async function satCfgSave(id, btn) {
   const cfg = { led_pin: Number($("scPin").value), led_count: Number($("scCount").value), bright: Number($("scBright").value), gain: Number($("scGain").value) };
@@ -952,11 +972,13 @@ function satHtml(s) {
   const newer = voice.latest && s.fw && s.fw !== voice.latest;
   const btn = s.online && !(o && o.done == null) && voice.latest
     ? `<button class="small ${newer ? "primary" : ""}" onclick="voiceOta('${esc(s.id)}',this)">${newer ? "Оновити до " + esc(voice.latest) : "Перепрошити"}</button>` : "";
+  const forget = s.online ? "" : `<button class="small ghost" title="Прибрати зі списку" aria-label="Прибрати плату зі списку" onclick="satForget('${esc(s.id)}',this)">✕</button>`;
   const gear = s.online ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
   return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
     <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
     ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}
-    ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}</div>${btn}${gear}
+    ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}
+    ${s.online ? `<div style="display:flex;align-items:center;gap:8px;margin-top:6px"><span class="s">мікрофон</span><div style="flex:1;max-width:220px;height:8px;background:var(--card2);border-radius:4px;overflow:hidden"><div id="lv_${esc(s.id)}" style="height:8px;width:0;background:var(--accent);transition:width .2s"></div></div></div><div class="s" id="lt_${esc(s.id)}"></div>` : ""}</div>${btn}${gear}${forget}
     ${voiceSatEdit === s.id && s.online ? `<div style="flex-basis:100%">${satCfgHtml(s)}</div>` : ""}</div>`;
 }
 async function voiceOta(id, btn) {
@@ -972,6 +994,7 @@ function voiceLogHtml() {
   return (voice.log || []).map((e) => `<div class="item"><div class="t"><div>${e.ok ? "✓" : "✗"} «${esc(e.text)}»</div><div class="s ${e.ok ? "acc" : ""}">${esc(e.info || "")} · ${esc(e.sat || "")} · ${vtime(e.at)}</div></div></div>`).join("") || `<div class="empty">Ще нічого не казали</div>`;
 }
 function voiceView() {
+  voiceWatchAt = 0; setTimeout(voiceWatch, 0);
   if (!voice) { setTimeout(loadVoice, 0); return `<div class="page"><div class="muted">Завантаження…</div></div>`; }
   if (voice.error) return `<div class="page"><div class="card"><div class="status bad">${esc(voice.error)}</div><div><button onclick="voice=null;render()">Ще раз</button></div></div></div>`;
   const v = voice.voice || {};

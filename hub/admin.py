@@ -737,6 +737,21 @@ class Admin:
         self.hub.broadcast({"t": "voice_ota", "sat": sat["id"], "board": board})
         return {}
 
+    async def on_voice_sat_forget(self, msg):
+        """Прибрати з «Стану» плату, яка відключилась (повернеться сама, коли знову підключиться)."""
+        sid = str(msg.get("sat") or "")
+        sat = self.voice_sats.get(sid)
+        if sat and sat.get("online"):
+            raise ValueError("Плата на зв'язку — прибрати можна лише відключену")
+        self.voice_sats.pop(sid, None)
+        self.hub.broadcast({"t": "voice_event", "event": {"kind": "forget", "id": sid}, "sats": list(self.voice_sats.values())})
+        return {}
+
+    async def on_voice_watch(self, msg):
+        """Панель відкрила вкладку «Голос» — сервіс шле рівень звуку плат наступні 30 с (панель продовжує)."""
+        self.hub.broadcast({"t": "voice_watch", "sec": 30})
+        return {}
+
     async def on_voice_audio(self, msg):
         """Запис з мікрофона панелі (телефон, екран Pi): PCM16 16 кГц у base64 → сервісу iot-voice."""
         pcm = msg.get("pcm") or ""
@@ -815,6 +830,9 @@ class Admin:
                 self.voice_sats = {}       # сервіс перезапустився — плати підключаться заново
             self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values()), "svc": self.voice_svc})
             return {}
+        if ev.get("kind") == "level":          # рівень звуку плат (поки панель дивиться) — нікуди не пишемо
+            self.hub.broadcast({"t": "voice_level", "levels": ev.get("levels") or {}})
+            return {}
         if ev.get("kind") == "cfg":            # плата прийняла (чи ні) налаштування з панелі
             self.voice_log.appendleft({"sat": ev.get("sat"), "text": "налаштування плати", "ok": bool(ev.get("ok")),
                                        "info": ev.get("text"), "at": ev["at"]})
@@ -830,7 +848,9 @@ class Admin:
             self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})
             return {}
         if ev.get("kind") == "sat":
-            sid = str(ev.get("id") or ev.get("name") or "?")
+            if not ev.get("id"):              # без id — не плата-«вухо» (старий iot-voice слав і таке)
+                return {}
+            sid = str(ev.get("id"))
             self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "board", "online", "at", "led_pin", "led_count", "bright", "gain")}
         else:
             self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})   # req лише в розсилці
