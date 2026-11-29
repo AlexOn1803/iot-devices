@@ -60,7 +60,7 @@ async def main():
         async with aiohttp.ClientSession() as s:
             # веб-панель
             async with s.get("http://127.0.0.1:17720/") as r:
-                check("веб-панель віддається", r.status == 200 and "IoT Хаб" in await r.text())
+                check("веб-панель віддається", r.status == 200 and "<title>Хаб</title>" in await r.text())
             async with s.post("http://127.0.0.1:17720/api/login", json={"pin": "000000x"}) as r:
                 check("неправильний PIN відхилено", r.status == 403)
             async with s.post("http://127.0.0.1:17720/api/login", json={"pin": cfg["pin"]}) as r:

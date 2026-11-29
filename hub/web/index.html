@@ -1063,7 +1063,8 @@ function satHtml(s) {
   const forget = s.online ? "" : `<button class="small ghost" title="Прибрати зі списку" aria-label="Прибрати плату зі списку" onclick="satForget('${esc(s.id)}',this)">✕</button>`;
   const recBtn = s.online ? `<button class="small" title="Записати 5 с і показати, що почув розпізнавач" onclick="satRecord('${esc(s.id)}',this)">Перевірити звук</button>` : "";
   const gear = s.online && !isPi ? `<button class="small ghost" title="Налаштувати" aria-label="Налаштувати плату" onclick="voiceSatEdit=voiceSatEdit==='${esc(s.id)}'?null:'${esc(s.id)}';$('vStat').innerHTML=voiceStatHtml()">${GEAR_SVG}</button>` : "";
-  return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t"><div>${esc(s.name || s.id)}</div>
+  // текст займає щонайменше ~220 px, а кнопки на вузькому екрані переносяться під нього
+  return `<div class="item" style="flex-wrap:wrap"><span class="dot ${s.online ? "ok" : ""}"></span><div class="t" style="flex:1 1 220px"><div>${esc(s.name || s.id)}</div>
     <div class="s">${s.online ? "слухає" : "відключилась " + vtime(s.at)}${s.ip ? " · " + esc(s.ip) : ""}${s.board ? " · " + (isPi ? "мікрофон у USB Pi" : s.board === "esp32c3" ? "ESP32-C3" : "ESP32-S3") : ""}${s.fw && !isPi ? " · прошивка " + esc(s.fw) : ""}${newer ? ` · <span class="acc">є ${esc(voice.latest)}</span>` : s.fw && voice.latest ? " · актуальна" : ""}</div>
     ${o ? `<div class="s ${o.done === false ? "" : "acc"}" style="${o.done === false ? "color:var(--warn)" : ""}">${esc(o.text || "")}</div>${o.pct != null && o.done == null ? `<div style="height:6px;background:var(--card2);border-radius:3px;margin-top:4px"><div style="height:6px;width:${o.pct}%;background:var(--accent);border-radius:3px"></div></div>` : ""}` : ""}
     ${s.online && s.led_pin != null ? `<div class="s">світлодіод GPIO${s.led_pin}${s.led_count > 1 ? " × " + s.led_count : ""}</div>` : ""}

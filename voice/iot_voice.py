@@ -754,23 +754,52 @@ class Camera:
         if self.task is None or self.task.done():
             self.task = asyncio.get_event_loop().create_task(self.run())
 
+    # як просити кадри в камери: спершу стиснені самою камерою (MJPEG) — у десятки разів менше даних по USB;
+    # «сирі» YUYV на 640×480 часто не встигають, і ffmpeg доповнює неповний кадр нулями (зелена картинка)
+    MODES = (("mjpeg", "640x480", "10"), ("yuyv422", "640x480", "5"), ("yuyv422", "320x240", "10"))
+
     async def run(self):
-        cmd = self.svc.cfg.get("camera_cmd")       # для тестів — підставна «камера»
-        if not cmd:
-            dev = self.device()
-            if not dev:
-                await self.svc.hub.event({"kind": "cam", "error": "камеру не знайдено — встав USB-камеру в Pi"})
+        test_cmd = self.svc.cfg.get("camera_cmd")       # для тестів — підставна «камера»
+        if test_cmd:
+            frames, err = await self.stream(test_cmd)
+            if not frames:
+                await self.svc.hub.event({"kind": "cam", "error": "камера не віддає картинку: %s" % (err or "немає кадрів")})
+            return
+        dev = self.device()
+        if not dev:
+            await self.svc.hub.event({"kind": "cam", "error": "камеру не знайдено — встав USB-камеру в Pi"})
+            return
+        modes = list(self.MODES)
+        if getattr(self, "good_mode", None) in modes:      # що спрацювало минулого разу — першим
+            modes.remove(self.good_mode)
+            modes.insert(0, self.good_mode)
+        err = ""
+        for fmt, size, fps in modes:
+            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2", "-input_format", fmt,
+                   "-framerate", fps, "-video_size", size, "-i", dev,
+                   "-vf", "fps=2", "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+            frames, err = await self.stream(cmd)
+            if frames:
+                if self.good_mode != (fmt, size, fps):
+                    log.info("камера %s: %s %s", dev, fmt, size)
+                self.good_mode = (fmt, size, fps)
                 return
-            cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2", "-video_size", "640x480", "-i", dev,
-                   "-vf", "fps=2", "-q:v", "8", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+            if time.time() >= self.until:
+                return
+        await self.svc.hub.event({"kind": "cam", "error": "камера не віддає картинку: %s" % (err or "немає кадрів")})
+
+    good_mode = None
+
+    async def stream(self, cmd):
+        """Читати JPEG-кадри з ffmpeg і слати панелі (не частіше 2 на с), поки панель дивиться.
+        → (скільки кадрів було, текст помилки ffmpeg)."""
         try:
             proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                         stderr=asyncio.subprocess.PIPE)
         except FileNotFoundError:
-            await self.svc.hub.event({"kind": "cam", "error": "немає ffmpeg — онови хаб, він доставить"})
-            return
+            return 0, "немає ffmpeg — онови хаб, він доставить"
         import base64
-        buf, last, frames = b"", 0.0, 0
+        buf, last, frames, err = b"", 0.0, 0, ""
         try:
             while time.time() < self.until:
                 try:
@@ -778,15 +807,10 @@ class Camera:
                 except asyncio.TimeoutError:
                     data = None
                 if not data:
-                    err = b""
-                    if proc.returncode is not None or not data:
-                        try:
-                            err = await asyncio.wait_for(proc.stderr.read(400), 1)
-                        except Exception:
-                            pass
-                    if not frames:
-                        await self.svc.hub.event({"kind": "cam", "error": "камера не віддає картинку: %s"
-                                                  % (err.decode("utf-8", "replace").strip() or "немає кадрів")})
+                    try:
+                        err = (await asyncio.wait_for(proc.stderr.read(400), 1)).decode("utf-8", "replace").strip()
+                    except Exception:
+                        pass
                     break
                 buf += data
                 while True:
@@ -803,6 +827,7 @@ class Camera:
         finally:
             if proc.returncode is None:
                 proc.kill()
+        return frames, err
 
 
 class Service:
