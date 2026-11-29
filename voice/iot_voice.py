@@ -766,7 +766,9 @@ class Camera:
     # як просити кадри в камери: спершу стиснені самою камерою (MJPEG) — у десятки разів менше даних по USB;
     # «сирі» YUYV на 640×480 часто не встигають, і ffmpeg доповнює неповний кадр нулями (зелена картинка)
     # (а коли кадри приходять неповними — це видно з попереджень ffmpeg — береться наступний режим)
-    MODES = (("mjpeg", "640x480", "15"), ("mjpeg", "320x240", "15"), ("yuyv422", "320x240", "10"),
+    # MJPEG — без перекодування: кадри камери як є (лише Huffman-таблиці додаються, щоб браузер їх показав),
+    # а обірвані кадри (USB не встиг, камера одночасно шле й звук) відкидаються — див. stream()
+    MODES = (("mjpeg", "640x480", "30"), ("mjpeg", "320x240", "30"), ("yuyv422", "320x240", "10"),
              ("yuyv422", "640x480", "5"))
     restart = False
 
@@ -790,11 +792,14 @@ class Camera:
         while i < len(modes):
             fmt, size, rate = modes[i]
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-f", "v4l2", "-input_format", fmt,
-                   "-framerate", rate, "-video_size", size, "-i", dev,
-                   "-vf", "fps=%d" % self.fps, "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+                   "-framerate", rate, "-video_size", size, "-i", dev]
+            if fmt == "mjpeg":
+                cmd += ["-c:v", "copy", "-bsf:v", "mjpeg2jpeg", "-f", "mjpeg", "-"]
+            else:
+                cmd += ["-vf", "fps=%d" % self.fps, "-q:v", "6", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
             self.restart = False
-            await self.svc.hub.event({"kind": "cam", "info": "%s %s · %d к/с" % (
-                "MJPEG" if fmt == "mjpeg" else "YUYV", size.replace("x", "×"), self.fps)})
+            self.mode_text = "%s %s · %d к/с" % ("MJPEG" if fmt == "mjpeg" else "YUYV", size.replace("x", "×"), self.fps)
+            await self.svc.hub.event({"kind": "cam", "info": self.mode_text})
             frames, err = await self.stream(cmd)
             if self.restart and time.time() < self.until:
                 continue                            # змінили частоту — той самий режим ще раз
@@ -811,7 +816,87 @@ class Camera:
 
     good_mode = None
 
+    @staticmethod
+    def jpeg_ok(jpg):
+        """Цілий кадр: закінчується маркером EOI і (якщо є Pillow) повністю розпаковується."""
+        jpg = jpg.rstrip(b"\x00")
+        if len(jpg) < 1500 or not jpg.endswith(b"\xff\xd9"):
+            return False
+        try:
+            from PIL import Image
+        except ImportError:
+            return True
+        import io
+        try:
+            Image.open(io.BytesIO(jpg)).load()
+            return True
+        except Exception:
+            return False
+
     async def stream(self, cmd):
+        if "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "copy":
+            return await self.stream_copy(cmd)
+        return await self.stream_encoded(cmd)
+
+    async def stream_copy(self, cmd):
+        """MJPEG прямо з камери: ділимо потік за початками кадрів, шлемо лише цілі кадри (не частіше fps).
+        → (скільки цілих кадрів, причина). Якщо майже всі кадри обірвані — режим не годиться."""
+        try:
+            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.DEVNULL)
+        except FileNotFoundError:
+            return 0, "немає ffmpeg — онови хаб, він доставить"
+        import base64
+        self.proc = proc
+        buf, last, good, bad, checked = b"", 0.0, 0, 0, 0
+        stat_t, stat_good, stat_bad = time.monotonic(), 0, 0
+        SOI = b"\xff\xd8\xff"
+        try:
+            while time.time() < self.until:
+                try:
+                    data = await asyncio.wait_for(proc.stdout.read(131072), 8)
+                except asyncio.TimeoutError:
+                    data = None
+                if not data:
+                    return good, ("камера перестала віддавати кадри" if good else "немає кадрів")
+                buf += data
+                while True:
+                    a = buf.find(SOI)
+                    b = buf.find(SOI, a + 3) if a >= 0 else -1
+                    if a < 0 or b < 0:
+                        buf = buf[a:] if a >= 0 else b""
+                        break
+                    jpg, buf = buf[a:b], buf[b:]
+                    if time.monotonic() - last < 0.9 / self.fps:
+                        continue                    # цей кадр не потрібен (частота) — навіть не перевіряємо
+                    checked += 1
+                    if not self.jpeg_ok(jpg):
+                        bad += 1
+                        stat_bad += 1
+                        # перші ~40 перевірених — майже всі обірвані: цей розмір USB не тягне, пробуємо менший
+                        if checked >= 40 and good * 5 < checked:
+                            return 0, "%d%% кадрів обірвані" % (100 * bad // checked)
+                        continue
+                    good += 1
+                    stat_good += 1
+                    last = time.monotonic()
+                    await self.svc.hub.event({"kind": "cam", "jpg": base64.b64encode(jpg.rstrip(b"\x00")).decode()})
+                if time.monotonic() - stat_t > 5:
+                    total = stat_good + stat_bad
+                    if stat_bad and total:
+                        pct = 100 * stat_bad // total
+                        await self.svc.hub.event({"kind": "cam", "info": "%s · відкинуто %d%% обірваних кадрів%s" % (
+                            self.mode_text, pct, " — спробуй інший USB-порт (синій, USB 3)" if pct >= 30 else "")})
+                    stat_t, stat_good, stat_bad = time.monotonic(), 0, 0
+            return good, ""
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            self.proc = None
+
+    mode_text = ""
+
+    async def stream_encoded(self, cmd):
         """Читати JPEG-кадри з ffmpeg і слати панелі (не частіше 2 на с), поки панель дивиться.
         → (скільки кадрів було, текст помилки ffmpeg)."""
         try:

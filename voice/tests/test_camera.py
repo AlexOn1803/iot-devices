@@ -78,6 +78,47 @@ time.sleep(2)
     frames, err = await cam2.stream([sys.executable, "-c", fake])
     check("неповні кадри розпізнано — режим не годиться (%s)" % err[:40], frames == 0 and "неповні" in err)
 
+    # MJPEG прямо з камери (-c:v copy): цілі кадри впереміш з обірваними — на панель ідуть лише цілі
+    import io
+    import tempfile
+    try:
+        from PIL import Image
+    except ImportError:
+        print("SKIP MJPEG без перекодування — немає Pillow")
+        return
+    im = Image.new("RGB", (320, 240))
+    for x in range(0, 320, 8):              # смуги, щоб JPEG мав нормальний розмір
+        for y in range(240):
+            im.putpixel((x, y), (x % 256, y % 256, 120))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=85)
+    good = b.getvalue()
+    cut = good[: len(good) // 2]            # обірваний кадр: без кінця й без маркера EOI
+    d = tempfile.mkdtemp()
+    open(os.path.join(d, "good.jpg"), "wb").write(good)
+    open(os.path.join(d, "cut.jpg"), "wb").write(cut)
+    fake_cam = r'''
+import sys, time, os
+d = sys.argv[1]
+good = open(os.path.join(d, "good.jpg"), "rb").read()
+cut = open(os.path.join(d, "cut.jpg"), "rb").read()
+for i in range(40):
+    sys.stdout.buffer.write(good if i % 3 == 0 else cut)   # дві третини кадрів обірвані
+    sys.stdout.buffer.flush()
+    time.sleep(0.03)
+time.sleep(1)
+'''
+    svc3 = FakeSvc()
+    cam3 = iot_voice.Camera(svc3)
+    cam3.fps = 10
+    cam3.until = time.time() + 6
+    frames, err = await cam3.stream([sys.executable, "-c", fake_cam, d, "-c:v", "copy"])
+    sent = [e["jpg"] for e in svc3.hub.events if e.get("jpg")]
+    import base64
+    check("MJPEG з камери: на панель лише цілі кадри (%d з %d)" % (len(sent), frames),
+          sent and all(base64.b64decode(j) == good for j in sent))
+    check("обірвані кадри не показуються як зелені", frames > 0)
+
 
 asyncio.run(main())
 print("\nALL OK" if ok else "\nFAILED")

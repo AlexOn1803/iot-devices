@@ -21,6 +21,10 @@ if ! id iothub >/dev/null 2>&1; then echo "Спершу встанови хаб 
 say "Файли сервісу"
 mkdir -p "$DIR/models" "$DIR/hf"
 for f in iot_voice.py intents.py adpcm.py; do curl -fsSL "$RAW/voice/$f" -o "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"; done
+# Pillow — перевіряти, що кадр камери цілий (і при швидкому оновленні)
+if [ -x "$DIR/venv/bin/python" ] && ! "$DIR/venv/bin/python" -c "import PIL" 2>/dev/null; then
+  "$DIR/venv/bin/pip" install -q pillow || echo "Pillow не встановився — кадри камери перевірятимуться спрощено"
+fi
 
 # мікрофон і камера, вставлені в саму Pi: arecord (alsa-utils), ffmpeg, v4l2-ctl — і при швидкому оновленні
 NEED=""
@@ -37,7 +41,7 @@ if [ "${IOT_VOICE_QUICK:-0}" != "1" ]; then
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv unzip curl avahi-daemon >/dev/null
   [ -d "$DIR/venv" ] || python3 -m venv "$DIR/venv"
   "$DIR/venv/bin/pip" install -q --upgrade pip
-  "$DIR/venv/bin/pip" install -q --upgrade vosk numpy aiohttp
+  "$DIR/venv/bin/pip" install -q --upgrade vosk numpy aiohttp pillow
   if [ -n "$WHISPER" ]; then "$DIR/venv/bin/pip" install -q --upgrade faster-whisper; fi
 
   if [ ! -d "$DIR/models/$MODEL" ]; then
