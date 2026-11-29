@@ -9,9 +9,12 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
-#include <ESP_I2S.h>
+#include "driver/i2s_std.h"
+#include "freertos/stream_buffer.h"
 #include <Update.h>
 #include "config.h"
+
+extern volatile bool audioPaused;   // нижче, у розділі «звук»
 
 // версію підставляє збірка на GitHub (fw_version.h); зібрана вручну в Arduino IDE — «dev»
 #if __has_include("fw_version.h")
@@ -23,7 +26,6 @@
 #define RATE 16000
 #define CHUNK 512            // семплів у кадрі (32 мс)
 
-I2SClass i2s;
 Preferences prefs;
 WebServer web(80);
 DNSServer dns;
@@ -263,6 +265,7 @@ void otaReceive(const String &line) {
     return;
   }
   if (md5.length() == 32) Update.setMD5(md5.c_str());
+  audioPaused = true;                         // звук під час оновлення не потрібен
   static uint8_t buf[4096];
   size_t got = 0;
   int lastPct = -1;
@@ -286,6 +289,7 @@ void otaReceive(const String &line) {
   }
   String err = got < size ? "обірвалось на " + String(got * 100 / size) + "%" : String(Update.errorString());
   Update.abort();
+  audioPaused = false;
   Serial.println("Оновлення не вдалося: " + err);
   sendJson("{\"ota_err\":\"" + err + "\"}");
   setLed(L_ERR);
@@ -341,22 +345,85 @@ void readPi() {
 }
 
 // ------------------------------------------------------------------ звук
-int32_t raw[CHUNK];
-int16_t pcm[CHUNK];
-float dc = 0;
+// Мікрофон читає окреме завдання з вищим пріоритетом, ніж loop(), у буфер на 1 с. Так звук не губиться,
+// поки плата відправляє дані по Wi-Fi чи віддає сторінку (особливо на одноядерній ESP32-C3).
+// DMA — 8×512 семплів (~256 мс), а не 90 мс, як у бібліотеці ESP_I2S.
+i2s_chan_handle_t rxChan = nullptr;
+StreamBufferHandle_t audioBuf = nullptr;
+volatile uint32_t i2sOverflows = 0;      // DMA переповнився — шматок звуку втрачено ще до буфера
+volatile uint32_t samplesDropped = 0;    // буфер на 1 с повний — loop() не встигав відправляти
+volatile bool audioPaused = false;       // під час оновлення прошивки
+uint32_t lossSentMs = 0, lossSentAt = 0;
+
+static bool IRAM_ATTR onRecvOverflow(i2s_chan_handle_t, i2s_event_data_t *, void *) {
+  i2sOverflows++;
+  return false;
+}
+
+bool micBegin() {
+  i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+  cc.dma_desc_num = 8;
+  cc.dma_frame_num = 512;
+  if (i2s_new_channel(&cc, NULL, &rxChan) != ESP_OK) return false;
+  i2s_std_config_t sc = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(RATE),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)MIC_SCK,
+      .ws = (gpio_num_t)MIC_WS,
+      .dout = I2S_GPIO_UNUSED,
+      .din = (gpio_num_t)MIC_SD,
+      .invert_flags = {false, false, false},
+    },
+  };
+  sc.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;  // L/R мікрофона на GND — лівий канал
+  if (i2s_channel_init_std_mode(rxChan, &sc) != ESP_OK) return false;
+  i2s_event_callbacks_t cb = {};
+  cb.on_recv_q_ovf = onRecvOverflow;
+  i2s_channel_register_event_callback(rxChan, &cb, NULL);
+  return i2s_channel_enable(rxChan) == ESP_OK;
+}
+
+void audioTask(void *) {
+  static int32_t raw[256];
+  static int16_t out[256];
+  float dc = 0;
+  for (;;) {
+    size_t got = 0;
+    if (i2s_channel_read(rxChan, raw, sizeof(raw), &got, portMAX_DELAY) != ESP_OK) continue;
+    int n = got / 4;
+    int shift = 16 - micGain;
+    for (int i = 0; i < n; i++) {
+      float x = (float)(raw[i] >> shift);
+      dc += (x - dc) * 0.002f;               // прибрати постійну складову INMP441
+      float y = x - dc;
+      out[i] = y > 32767 ? 32767 : (y < -32768 ? -32768 : (int16_t)y);
+    }
+    if (audioPaused) continue;
+    size_t put = xStreamBufferSend(audioBuf, out, n * 2, 0);
+    if (put < (size_t)n * 2) samplesDropped += (n * 2 - put) / 2;
+  }
+}
+
+// скільки мілісекунд звуку втрачено від старту (DMA-переповнення ≈ 32 мс кожне)
+uint32_t lostMs() { return i2sOverflows * 32 + samplesDropped / 16; }
 
 void audioTick() {
-  size_t got = i2s.readBytes((char *)raw, sizeof(raw));
-  int n = got / 4;
-  if (n <= 0) return;
-  int shift = 16 - micGain;
-  for (int i = 0; i < n; i++) {
-    float x = (float)(raw[i] >> shift);
-    dc += (x - dc) * 0.002f;                 // прибрати постійну складову INMP441
-    float y = x - dc;
-    pcm[i] = y > 32767 ? 32767 : (y < -32768 ? -32768 : (int16_t)y);
+  static int16_t pcm[CHUNK];
+  bool sent = false;
+  while (xStreamBufferBytesAvailable(audioBuf) >= sizeof(pcm)) {
+    xStreamBufferReceive(audioBuf, pcm, sizeof(pcm), 0);
+    if (pi.connected()) sendFrame('A', (uint8_t *)pcm, sizeof(pcm));
+    sent = true;
   }
-  if (pi.connected()) sendFrame('A', (uint8_t *)pcm, n * 2);
+  // раз на 2 с, якщо щось губилося, — повідомити Pi (видно в «Перевірити звук»)
+  if (pi.connected() && millis() - lossSentAt > 2000) {
+    lossSentAt = millis();
+    uint32_t l = lostMs();
+    if (l != lossSentMs) { lossSentMs = l; sendJson("{\"loss_ms\":" + String(l) + "}"); }
+  }
+  if (!sent) delay(4);                       // нема звуку — дати час Wi-Fi (не крутити loop() вхолосту)
 }
 
 // ------------------------------------------------------------------ кнопка BOOT
@@ -405,9 +472,9 @@ void setup() {
 #endif
   ledColor(0, 0, 0);
 
-  i2s.setPins(MIC_SCK, MIC_WS, -1, MIC_SD);
-  if (!i2s.begin(I2S_MODE_STD, RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT))
-    Serial.println("Помилка I2S: перевір піни мікрофона в config.h");
+  audioBuf = xStreamBufferCreate(RATE * 2, sizeof(int16_t) * CHUNK);   // 1 с звуку
+  if (!micBegin()) Serial.println("Помилка I2S: перевір піни мікрофона в config.h");
+  else xTaskCreatePinnedToCore(audioTask, "audio", 4096, NULL, 5, NULL, ARDUINO_RUNNING_CORE);
 
   if (!wifiSsid.length()) {
     startPortal();
@@ -466,6 +533,6 @@ void loop() {
       if (led != L_PORTAL && led != L_NOHUB && millis() - lostAt > 4000) setLed(L_NOHUB);
     }
   }
-  audioTick();                                  // блокує ~32 мс, поки DMA набирає кадр
+  audioTick();                                  // звук з буфера завдання мікрофона — на Pi
   ledTick();
 }

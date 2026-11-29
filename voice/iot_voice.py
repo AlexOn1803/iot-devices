@@ -246,6 +246,9 @@ class Session:
         self.ring_len = 0
         self.pre = collections.deque(maxlen=25)       # ~0.8 с до початку мовлення (коли пропускаємо тишу)
         self.recording = None                         # перевірка звуку з панелі: {"left": семплів, "buf", "loud"}
+        self.busy = 0.0                               # скільки часу пішло на Vosk (для журналу «Pi не встигає»)
+        self.loss_ms = 0                              # скільки звуку втратила плата від старту (повідомляє сама)
+        self.dropped = 0.0                            # скільки секунд звуку відкинуто через відставання
         self.noise = 300.0
         self.quiet = 0
         self.led_now = None
@@ -334,7 +337,10 @@ class Session:
 
     async def feed(self, pcm):
         self.keep(pcm)
-        if self.rec.AcceptWaveform(pcm):
+        t0 = time.monotonic()
+        final = await asyncio.get_event_loop().run_in_executor(self.svc.vosk_pool, self.rec.AcceptWaveform, pcm)
+        self.busy += time.monotonic() - t0
+        if final:
             await self.on_final(json.loads(self.rec.Result()))
         else:
             p = json.loads(self.rec.PartialResult()).get("partial", "")
@@ -446,12 +452,21 @@ class Session:
     async def process(self):
         """Обробка звуку окремо від читання: поки виконується команда чи думає Whisper, з'єднання з платою
         й далі читається (інакше буфер переповнювався, плата рвала зв'язок і блимала жовтим)."""
+        stat_t, stat_audio = time.monotonic(), 0.0
         while True:
             pcm = await self.q.get()
             try:
                 await self.audio(pcm)
             except Exception as e:
                 log.warning("плата %s: обробка звуку: %s", self.name, e)
+            await asyncio.sleep(0)            # дати циклу подій прочитати плату й хаб
+            stat_audio += len(pcm) / 2 / RATE
+            if time.monotonic() - stat_t > 60 and stat_audio > 0:
+                load = self.busy / stat_audio
+                if load > 0.8 or self.dropped:
+                    log.warning("плата %s: розпізнавання займає %d%% реального часу%s", self.name, load * 100,
+                                ", відкинуто %.1f с звуку — Pi не встигає" % self.dropped if self.dropped else "")
+                stat_t, stat_audio, self.busy, self.dropped = time.monotonic(), 0.0, 0.0, 0.0
 
     async def run(self):
         peer = self.writer.get_extra_info("peername") or ("?",)
@@ -463,8 +478,10 @@ class Session:
                 kind, n = hdr[0:1], struct.unpack("<H", hdr[1:3])[0]
                 data = await self.reader.readexactly(n) if n else b""
                 if kind == b"A":
-                    if self.q.qsize() > 400:       # ~13 с звуку в черзі — Pi не встигає; найстаріше відкидаємо
-                        self.q.get_nowait()
+                    # Pi не встигає: у спокої тримаємо не більше ~2 с (потрібне лише свіже), під час команди — ~13 с
+                    limit = 60 if self.state == self.IDLE and self.recording is None else 400
+                    while self.q.qsize() > limit:
+                        self.dropped += len(self.q.get_nowait()) / 2 / RATE
                     self.q.put_nowait(data)
                 elif kind == b"J":
                     j = json.loads(data.decode("utf-8", "replace"))
@@ -490,6 +507,8 @@ class Session:
                         await self.led("idle" if self.svc.hub.connected else "nohub")
                     if j.get("ptt"):
                         await self.ptt()
+                    if "loss_ms" in j:                # плата губить звук (мікрофон не встигає за Wi-Fi)
+                        self.loss_ms = int(j["loss_ms"] or 0)
                     if (j.get("cfg_ok") and j.get("restart")) or j.get("ota_ok"):
                         self.svc.seen.setdefault(self.info.get("id"), {"connects": 0, "reboots": 0, "up": None})["expected"] = True
                     if j.get("cfg_ok"):
@@ -536,6 +555,7 @@ class Service:
         self.hub.stt = "Vosk" + (" + Whisper " + self.engines.whisper_name if self.engines.whisper_name else "")
         from concurrent.futures import ThreadPoolExecutor
         self.pool = ThreadPoolExecutor(1)
+        self.vosk_pool = ThreadPoolExecutor(4)   # розпізнавання потоку плат — не в циклі подій
         self.sessions = set()
         self.seen = {}          # id плати -> {"connects", "reboots", "up"}: скільки разів підключалась і перезапускалась
 
@@ -603,7 +623,7 @@ class Service:
         if s is None:
             return
         sec = max(2.0, min(8.0, float(m.get("sec") or 5)))
-        s.recording = {"left": int(sec * RATE), "buf": bytearray(), "loud": 0, "chunks": 0}
+        s.recording = {"left": int(sec * RATE), "buf": bytearray(), "loud": 0, "chunks": 0, "loss0": s.loss_ms}
         await self.hub.event({"kind": "rec", "id": s.info.get("id"), "sat": s.name, "state": "recording", "sec": sec})
 
     def analyze(self, pcm: bytes, loud_pct: int):
@@ -615,9 +635,21 @@ class Service:
         frms = np.sqrt(np.mean(frames * frames, axis=1)) if frames.size else np.array([0.0])
         text = self.recognize(pcm)
         has_wake, rest = intents.split_wake(text, tuple(self.hub.voice.get("wake") or intents.WAKE))
+        # ознаки неправильного формату звуку з плати:
+        #  zero_pct — частка нульових семплів (через один нуль → плата віддає два канали замість одного);
+        #  alt_db — різниця гучності парних і непарних семплів;
+        #  hf_pct — частка енергії вище 4 кГц (у мовленні зазвичай < 15 %; багато — шум/зсув бітів чи інша частота)
+        even, odd = x[0::2], x[1::2]
+        rms = lambda a: float(np.sqrt(np.mean(a * a))) if len(a) else 0.0
+        spec = np.abs(np.fft.rfft(x - np.mean(x))) ** 2 if len(x) else np.array([0.0])
+        freqs = np.fft.rfftfreq(len(x), 1 / RATE) if len(x) else np.array([0.0])
+        hf = float(np.sum(spec[freqs > 4000]) / max(float(np.sum(spec)), 1e-9))
         return {"text": text, "wake": has_wake, "peak_db": db(peak), "speech_db": db(np.percentile(frms, 95)),
                 "noise_db": db(np.percentile(frms, 10)), "clip_pct": round(100 * float(np.mean(np.abs(x) >= 32000)), 2),
-                "dc": round(float(np.mean(x)), 1), "loud_pct": loud_pct}
+                "dc": round(float(np.mean(x)), 1), "loud_pct": loud_pct,
+                "zero_pct": round(100 * float(np.mean(x == 0)), 1),
+                "alt_db": round(20 * np.log10(max(rms(even), 1.0) / max(rms(odd), 1.0)), 1),
+                "hf_pct": round(100 * hf, 1)}
 
     async def record_done(self, s, r):
         import base64, io, wave
@@ -627,6 +659,8 @@ class Service:
                                                                    int(100 * r["loud"] / max(1, r["chunks"])))
         except Exception as e:
             info = {"error": str(e)}
+        await asyncio.sleep(2.5)                      # плата шле лічильник втрат раз на 2 с
+        info["lost_ms"] = max(0, s.loss_ms - r["loss0"])
         bio = io.BytesIO()
         with wave.open(bio, "wb") as w:
             w.setnchannels(1)

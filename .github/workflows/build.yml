@@ -86,11 +86,12 @@ jobs:
 
       - name: Hub (Raspberry Pi) on fake devices
         run: |
-          pip install -q aiohttp paho-mqtt amqtt
+          pip install -q aiohttp paho-mqtt amqtt numpy
           timeout 120 python3 hub/tests/test_hub.py
           timeout 180 python3 hub/tests/test_server.py
           timeout 120 python3 hub/tests/test_admin.py
           python3 voice/tests/test_intents.py
+          timeout 60 python3 voice/tests/test_backlog.py
           bash -n voice/install.sh
           bash -n hub/install.sh
 

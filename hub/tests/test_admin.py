@@ -279,6 +279,8 @@ async def main():
                         r8, w8 = await asyncio.open_connection("127.0.0.1", 17830)
                         h8 = json.dumps({"id": "rec1", "name": "Запис", "fw": "1"}).encode()
                         w8.write(b"J" + _st2.pack("<H", len(h8)) + h8)
+                        l8 = json.dumps({"loss_ms": 10}).encode()        # плата вже колись губила 10 мс
+                        w8.write(b"J" + _st2.pack("<H", len(l8)) + l8)
                         await w8.drain()
                         for _ in range(20):
                             a = await call("voice_record", sat="rec1")
@@ -286,9 +288,17 @@ async def main():
                                 break
                             await asyncio.sleep(0.3)
                         check("голос: перевірка звуку запущена", a.get("ok") or print(a))
+                        for _ in range(20):         # дочекатися, що сервіс справді почав запис
+                            await call("voice_get")
+                            if any(e.get("state") == "recording" and e.get("id") == "rec1" for e in recs):
+                                break
+                            await asyncio.sleep(0.2)
                         wf8 = _wv.open(wav)
                         pcm8 = wf8.readframes(wf8.getnframes()) + bytes(32000 * 3)
                         for i in range(0, len(pcm8), 1024):
+                            if i == 32768:                               # під час запису загубила ще 120 мс
+                                l8 = json.dumps({"loss_ms": 130}).encode()
+                                w8.write(b"J" + _st2.pack("<H", len(l8)) + l8)
                             w8.write(b"A" + _st2.pack("<H", len(pcm8[i:i + 1024])) + pcm8[i:i + 1024])
                             await w8.drain()
                             await asyncio.sleep(0.004)
@@ -304,6 +314,8 @@ async def main():
                         check("голос: перевірка звуку — почуто «%s», «Джарвіс» %s" % ((done or {}).get("text"), "так" if (done or {}).get("wake") else "ні"),
                               done and done.get("wake") and "світл" in done.get("text", "") and ok_wav)
                         check("голос: у перевірці є цифри звуку", done and done.get("speech_db", -99) > -40 and done.get("clip_pct", 99) < 1)
+                        check("голос: перевірка показує втрачений платою звук (%s мс)" % (done or {}).get("lost_ms"),
+                              done and done.get("lost_ms") == 120 and abs(done.get("alt_db", 99)) < 3 and done.get("zero_pct", 99) < 10)
 
                         # лічильники: перепідключення (з причиною) і перезапуски плати
                         import struct as _st

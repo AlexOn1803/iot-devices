@@ -913,11 +913,15 @@ function voiceRecHtml(id) {
   if (r.speech_db - r.noise_db < 10) tips.push("голос ледве голосніший за шум — перевір мікрофон і дроти SCK/WS/SD, L/R на GND");
   if (Math.abs(r.dc) > 2000) tips.push("сильний зсув сигналу — схоже на неправильне підключення мікрофона");
   if (r.loud_pct < 5 && r.speech_db > -45) tips.push("фільтр тиші не помітив мовлення");
+  if (r.lost_ms > 40) tips.push(`плата губила звук (${r.lost_ms} мс за 5 с) — голос рветься; онови прошивку плати`);
+  if (r.zero_pct > 30 || Math.abs(r.alt_db) > 6) tips.push("звук приходить у неправильному форматі (через один семпл тиша) — потрібне виправлення прошивки");
+  else if (r.hf_pct > 35 && r.speech_db > -45) tips.push("у звуку забагато високих частот — схоже на неправильний формат даних мікрофона");
   if (!r.text) tips.push("розпізнавач не почув жодного слова");
   else if (!r.wake) tips.push("слово «Джарвіс» не почуто — спробуй чіткіше або ближче");
   return `<div class="sub" style="margin-top:8px;gap:6px">
     <div><b>Почув:</b> «${esc(r.text || "—")}» ${r.wake ? `<span class="status acc">· «Джарвіс» почуто ✓</span>` : ""}</div>
     <div class="s">голос ${r.speech_db} дБ · шум ${r.noise_db} дБ · пік ${r.peak_db} дБ · перевантаження ${r.clip_pct}% · мовлення ${r.loud_pct}% часу</div>
+    <div class="s">формат: нулі ${r.zero_pct ?? "?"}% · парні/непарні ${r.alt_db ?? "?"} дБ · високі частоти ${r.hf_pct ?? "?"}% · втрачено ${r.lost_ms ?? "?"} мс</div>
     ${r.wav ? `<audio controls src="data:audio/wav;base64,${r.wav}" style="width:100%;max-width:360px"></audio>` : ""}
     ${tips.length ? `<div class="s" style="color:var(--amber)">${tips.map(esc).join("<br>")}</div>` : `<div class="s acc">Звук у нормі.</div>`}
   </div>`;
