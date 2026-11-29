@@ -429,30 +429,55 @@ class Session:
             self.quiet = 0
             await self.led("listen")
 
+    async def process(self):
+        """Обробка звуку окремо від читання: поки виконується команда чи думає Whisper, з'єднання з платою
+        й далі читається (інакше буфер переповнювався, плата рвала зв'язок і блимала жовтим)."""
+        while True:
+            pcm = await self.q.get()
+            try:
+                await self.audio(pcm)
+            except Exception as e:
+                log.warning("плата %s: обробка звуку: %s", self.name, e)
+
     async def run(self):
         peer = self.writer.get_extra_info("peername") or ("?",)
+        self.q = asyncio.Queue()
+        worker = asyncio.get_event_loop().create_task(self.process())
         try:
             while True:
                 hdr = await asyncio.wait_for(self.reader.readexactly(3), 15)
                 kind, n = hdr[0:1], struct.unpack("<H", hdr[1:3])[0]
                 data = await self.reader.readexactly(n) if n else b""
                 if kind == b"A":
-                    await self.audio(data)
+                    if self.q.qsize() > 400:       # ~13 с звуку в черзі — Pi не встигає; найстаріше відкидаємо
+                        self.q.get_nowait()
+                    self.q.put_nowait(data)
                 elif kind == b"J":
                     j = json.loads(data.decode("utf-8", "replace"))
                     if "id" in j:
                         self.info = j
                         self.info["ip"] = peer[0]
+                        st = self.svc.seen.setdefault(j["id"], {"connects": 0, "reboots": 0, "up": None})
+                        st["connects"] += 1
+                        if st["up"] is not None and isinstance(j.get("up"), int) and j["up"] < 120 and st["connects"] > 1:
+                            if st.pop("expected", False):
+                                pass                  # перезапуск після оновлення чи зміни налаштувань — так і треба
+                            else:
+                                st["reboots"] += 1    # плата сама стартувала заново (живлення, збій)
+                        st["up"] = j.get("up")
                         log.info("підключилась плата %s (%s, прошивка %s)", self.name, peer[0], j.get("fw"))
                         await self.svc.hub.event({"kind": "sat", "id": j.get("id"), "name": self.name, "ip": peer[0],
                                                   "board": j.get("board") or "esp32s3",
                                                   "led_pin": j.get("led_pin"), "led_count": j.get("led_count"),
                                                   "bright": j.get("bright"), "gain": j.get("gain"),
-                                                  "fw": j.get("fw"), "online": True})
+                                                  "reconnects": st["connects"] - 1, "reboots": st["reboots"],
+                                                  "drop": j.get("drop") or "", "fw": j.get("fw"), "online": True})
                         self.led_now = None
                         await self.led("idle" if self.svc.hub.connected else "nohub")
                     if j.get("ptt"):
                         await self.ptt()
+                    if (j.get("cfg_ok") and j.get("restart")) or j.get("ota_ok"):
+                        self.svc.seen.setdefault(self.info.get("id"), {"connects": 0, "reboots": 0, "up": None})["expected"] = True
                     if j.get("cfg_ok"):
                         await self.svc.hub.event({"kind": "cfg", "id": self.info.get("id"), "sat": self.name, "ok": True,
                                                   "text": "плата перезапускається з новими налаштуваннями" if j.get("restart")
@@ -477,6 +502,7 @@ class Session:
         except Exception as e:
             log.warning("плата %s: %s", self.name, e)
         finally:
+            worker.cancel()
             if self.info.get("id"):       # з'єднання, що так і не назвалося (сканер портів тощо), — не плата
                 log.info("плата %s відключилась", self.name)
                 await self.svc.hub.event({"kind": "sat", "id": self.info.get("id"), "name": self.name, "ip": peer[0], "online": False})
@@ -496,6 +522,7 @@ class Service:
         from concurrent.futures import ThreadPoolExecutor
         self.pool = ThreadPoolExecutor(1)
         self.sessions = set()
+        self.seen = {}          # id плати -> {"connects", "reboots", "up"}: скільки разів підключалась і перезапускалась
 
     async def test_phrase(self, text):
         """Фраза з панелі («Перевірити»): виконати, як ніби її сказали після «Джарвіс»."""
@@ -605,9 +632,14 @@ class Service:
 
     async def watch_hub(self):
         """Плата показує, коли хаб недоступний (команди тоді не виконаються)."""
-        was = None
+        was, down_since = None, None
         while True:
             now = self.hub.connected
+            if not now:
+                down_since = down_since or time.time()
+                now = time.time() - down_since < 5      # коротке перепідключення до хаба не показуємо
+            else:
+                down_since = None
             if now != was:
                 for s in list(self.sessions):
                     if s.state == Session.IDLE:

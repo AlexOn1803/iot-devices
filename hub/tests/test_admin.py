@@ -270,6 +270,37 @@ async def main():
                         a = await call("voice_get")
                         check("голос: голе з'єднання до iot-voice не з'являється в «Стані»",
                               not any(x.get("name") == "плата" for x in a.get("sats", [])))
+                        # лічильники: перепідключення (з причиною) і перезапуски плати
+                        import struct as _st
+
+                        async def hello(**kw):
+                            r9, w9 = await asyncio.open_connection("127.0.0.1", 17830)
+                            hb = json.dumps(dict({"id": "cnt1", "name": "Лічильник", "fw": "1"}, **kw)).encode()
+                            w9.write(b"J" + _st.pack("<H", len(hb)) + hb)
+                            await w9.drain()
+                            await asyncio.sleep(0.6)
+                            return r9, w9
+
+                        async def sat_cnt():
+                            a = await call("voice_get")
+                            return next((x for x in a.get("sats", []) if x.get("id") == "cnt1"), {})
+                        _, w9 = await hello(up=500)
+                        w9.close(); await asyncio.sleep(0.5)
+                        _, w9 = await hello(up=530, drops=1, drop="pi")
+                        x1 = await sat_cnt()
+                        w9.close(); await asyncio.sleep(0.5)
+                        _, w9 = await hello(up=3, drops=0)
+                        x2 = await sat_cnt()
+                        b9 = json.dumps({"cfg_ok": 1, "restart": 1}).encode()
+                        w9.write(b"J" + _st.pack("<H", len(b9)) + b9); await w9.drain(); await asyncio.sleep(0.3)
+                        w9.close(); await asyncio.sleep(0.5)
+                        _, w9 = await hello(up=4)
+                        x3 = await sat_cnt()
+                        w9.close()
+                        check("голос: перепідключення плати рахуються з причиною", x1.get("reconnects") == 1 and x1.get("drop") == "pi"
+                              and x1.get("reboots") == 0)
+                        check("голос: плата, що стартувала заново сама, — перезапуск", x2.get("reboots") == 1)
+                        check("голос: перезапуск після зміни налаштувань не рахується як збій", x3.get("reboots") == 1)
                         await call("voice_watch")    # панель відкрила вкладку «Голос» — хочемо бачити рівень
                         h = json.dumps({"id": "s3", "name": "Вітальня", "fw": "test"}).encode()
                         w.write(b"J" + struct.pack("<H", len(h)) + h)

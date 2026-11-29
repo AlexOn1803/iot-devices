@@ -198,6 +198,11 @@ void startPortal() {
 // ------------------------------------------------------------------ зв'язок з Pi
 uint32_t nextTry = 0;
 String rxLine;
+IPAddress piIp;               // остання адреса Pi — перепідключення без повільного пошуку mDNS
+uint16_t piPort = VOICE_PORT;
+bool wasConnected = false;
+uint32_t drops = 0, lostAt = 0;   // скільки разів рвався зв'язок з Pi після старту, коли востаннє
+const char *dropWhy = "";         // "wifi" — пропав Wi-Fi, "pi" — Wi-Fi є, а з'єднання з Pi обірвалось
 
 void sendFrame(char kind, const uint8_t *data, uint16_t len) {
   uint8_t h[3] = {(uint8_t)kind, (uint8_t)(len & 0xFF), (uint8_t)(len >> 8)};
@@ -223,15 +228,26 @@ bool findPi(IPAddress &ip, uint16_t &port) {
 
 void connectPi() {
   if (pi.connected() || millis() < nextTry || WiFi.status() != WL_CONNECTED) return;
-  nextTry = millis() + 5000;
+  nextTry = millis() + 3000;
   IPAddress ip;
   uint16_t port;
-  if (!findPi(ip, port)) { Serial.println("Pi не знайдено в мережі (mDNS _iotvoice._tcp)"); setLed(L_NOHUB); return; }
-  if (!pi.connect(ip, port, 3000)) { Serial.printf("Pi %s:%u не відповідає\n", ip.toString().c_str(), port); setLed(L_NOHUB); return; }
+  // спершу відома адреса (швидко), і лише якщо не вийшло — пошук Pi в мережі
+  bool ok = piIp != IPAddress() && !piHost.length() && pi.connect(piIp, piPort, 1500);
+  if (!ok) {
+    if (!findPi(ip, port)) { Serial.println("Pi не знайдено в мережі (mDNS _iotvoice._tcp)"); return; }
+    if (!pi.connect(ip, port, 3000)) { Serial.printf("Pi %s:%u не відповідає\n", ip.toString().c_str(), port); return; }
+    piIp = ip;
+    piPort = port;
+  }
+  ip = piIp;
+  port = piPort;
+  wasConnected = true;
+  lostAt = 0;
   pi.setNoDelay(true);
   Serial.printf("Підключено до Pi %s:%u\n", ip.toString().c_str(), port);
   sendJson("{\"id\":\"" + devId + "\",\"name\":\"" + devName + "\",\"fw\":\"" FW_VERSION "\",\"board\":\"" BOARD_NAME "\",\"led_pin\":" + String(ledPin) + ",\"led_count\":" + String(ledCount) +
-           ",\"bright\":" + String(ledBright) + ",\"gain\":" + String(micGain) + ",\"rssi\":" + String(WiFi.RSSI()) + "}");
+           ",\"bright\":" + String(ledBright) + ",\"gain\":" + String(micGain) + ",\"rssi\":" + String(WiFi.RSSI()) +
+           ",\"up\":" + String(millis() / 1000) + ",\"drops\":" + String(drops) + ",\"drop\":\"" + dropWhy + "\"}");
   rxLine = "";
 }
 
@@ -436,7 +452,19 @@ void loop() {
   if (!portal || WiFi.status() == WL_CONNECTED) {
     connectPi();
     if (pi.connected()) readPi();
-    else if (led != L_PORTAL && led != L_NOHUB && millis() - ledSince > 1500) setLed(L_NOHUB);
+    else {
+      if (wasConnected) {                       // щойно обірвалось — одразу пробуємо знову
+        wasConnected = false;
+        drops++;
+        dropWhy = WiFi.status() == WL_CONNECTED ? "pi" : "wifi";
+        lostAt = millis();
+        nextTry = millis() + 300;
+        Serial.printf("Зв'язок з Pi обірвався (%s), №%u\n", dropWhy, (unsigned)drops);
+      }
+      if (!lostAt) lostAt = millis();
+      // жовтий — лише якщо зв'язку немає довше 4 с (коротке перепідключення не показуємо)
+      if (led != L_PORTAL && led != L_NOHUB && millis() - lostAt > 4000) setLed(L_NOHUB);
+    }
   }
   audioTick();                                  // блокує ~32 мс, поки DMA набирає кадр
   ledTick();

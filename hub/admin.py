@@ -851,7 +851,8 @@ class Admin:
             if not ev.get("id"):              # без id — не плата-«вухо» (старий iot-voice слав і таке)
                 return {}
             sid = str(ev.get("id"))
-            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "board", "online", "at", "led_pin", "led_count", "bright", "gain")}
+            self.voice_sats[sid] = {k: ev.get(k) for k in ("id", "name", "ip", "fw", "board", "online", "at", "led_pin", "led_count", "bright", "gain",
+                                                                   "reconnects", "reboots", "drop")}
         else:
             self.voice_log.appendleft({k: ev.get(k) for k in ("sat", "text", "ok", "info", "at")})   # req лише в розсилці
         self.hub.broadcast({"t": "voice_event", "event": ev, "sats": list(self.voice_sats.values())})
