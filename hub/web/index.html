@@ -205,7 +205,10 @@ async function act(btn, fn, okText) {
   catch (e) { toast(e.message); }
   finally { if (btn) btn.disabled = false; }
 }
-async function loadAdmin() { try { admin = await call("admin_get"); softRender(); } catch (e) { /* повторимо пізніше */ } }
+async function loadAdmin() {
+  try { admin = await call("admin_get"); softRender(); } catch (e) { return; /* повторимо пізніше */ }
+  if (APP && admin.hub) appCall("learn", { relay: admin.hub.relay || "", name: hubTitle }).catch(() => {});
+}
 // не перемальовувати, поки людина щось вводить (інакше зітре введене)
 function softRender() {
   const a = document.activeElement;
@@ -820,6 +823,7 @@ function micSet(state) {
   b.title = state === "rec" ? "Слухаю… натисни, щоб закінчити" : state === "busy" ? "Розпізнаю…" : "Сказати команду";
 }
 async function micToggle() {
+  if (APP) return appMic();
   if (mic.state === "rec") return micStop();
   if (mic.state === "busy") return;
   if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
@@ -864,9 +868,12 @@ function micStop() {
   }
   const bytes = new Uint8Array(pcm.buffer); let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  micSend(btoa(bin));
+}
+function micSend(pcm) {
   mic.req = uid();
   micSet("busy");
-  call("voice_audio", { pcm: btoa(bin), req: mic.req }, 20000)
+  call("voice_audio", { pcm, req: mic.req }, 20000)
     .then(() => { clearTimeout(mic.timer); mic.timer = setTimeout(() => { if (mic.state === "busy") { micSet("idle"); toast("Голосовий сервіс не відповів"); } }, 25000); })
     .catch((e) => { micSet("idle"); toast(e.message); });
 }
@@ -1151,9 +1158,9 @@ function voiceView() {
       <label class="c"><input type="checkbox" id="flErase" checked> стерти все на платі (рекомендовано)</label>
       <div class="sub"><b>Плата вставлена в USB Raspberry Pi</b>
         <div class="row"><button onclick="usbPorts(this)">Знайти порти</button>${usbPortList ? (usbPortList.length ? `<select id="flPort">${usbPortList.map((p) => `<option value="${esc(p.port)}">${esc(p.port)}${p.desc ? " — " + esc(p.desc) : ""}</option>`).join("")}</select><button class="primary" onclick="usbFlash(this,'voice')">Прошити</button>` : `<span class="muted">Плату не знайдено — встав її в USB Pi і натисни ще раз</span>`) : ""}</div></div>
-      <div class="sub"><b>Плата вставлена в USB цього комп'ютера</b>
-        ${window.isSecureContext && "serial" in navigator ? "" : `<div class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin && admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</div>`}
-        <div><button class="primary" onclick="webFlash(this,'voice')" ${window.isSecureContext && "serial" in navigator ? "" : "disabled"}>Вибрати порт і прошити</button></div></div>
+      <div class="sub"><b>Плата вставлена в USB ${APP ? "телефона (через OTG-перехідник)" : "цього комп'ютера"}</b>
+        ${canUsb() ? "" : `<div class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin && admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</div>`}
+        <div><button class="primary" onclick="webFlash(this,'voice')" ${canUsb() ? "" : "disabled"}>${APP ? "Прошити" : "Вибрати порт і прошити"}</button></div></div>
       <div id="flProg" class="muted"></div></div>
   </div>`;
 }
@@ -1178,7 +1185,7 @@ function settingsView() {
   if (!settingsView.asked) { settingsView.asked = true; setTimeout(conInfo, 0); }
   const h = admin.hub || {}, inv = admin.inverter || {}, tc = admin.tuyaCloud || {};
   const up = h.uptime != null ? (h.uptime > 86400 ? Math.floor(h.uptime / 86400) + " д " : "") + Math.floor(h.uptime % 86400 / 3600) + " год" : "—";
-  return `<div class="page stack">
+  return `<div class="page stack">${appCard()}
     <div class="card"><h3>Пристрої</h3><div class="list">${(admin.devices || []).map((d, i) => `<div class="item"><div class="t"><div>${esc(d.name)}</div><div class="s">${d.kind === "ESP" ? "плата ESP" : "розетка Tuya"}${d.ip ? " · " + esc(d.ip) : ""}</div></div><button class="small" onclick="moveDev(${i},-1)">↑</button><button class="small" onclick="moveDev(${i},1)">↓</button><button class="small" onclick="go('dev',{key:'${esc(d.key)}'})">Відкрити</button></div>`).join("") || `<div class="empty">Немає</div>`}</div></div>
 
     <div class="card"><h3>Додати плату ESP</h3><div class="muted">Плата має бути в тій самій Wi-Fi-мережі, що й Pi (перше підключення до Wi-Fi — з телефона через точку доступу плати «IoT-…»).</div>
@@ -1192,9 +1199,9 @@ function settingsView() {
       <label class="c"><input type="checkbox" id="flErase" checked> стерти все на платі (рекомендовано, якщо там була інша прошивка)</label>
       <div class="sub"><b>Плата вставлена в USB Raspberry Pi</b>
         <div class="row"><button onclick="usbPorts(this)">Знайти порти</button>${usbPortList ? (usbPortList.length ? `<select id="flPort">${usbPortList.map((p) => `<option value="${esc(p.port)}">${esc(p.port)}${p.desc ? " — " + esc(p.desc) : ""}</option>`).join("")}</select><button class="primary" onclick="usbFlash(this)">Прошити</button>` : `<span class="muted">Плату не знайдено — встав її в USB Pi і натисни ще раз</span>`) : ""}</div></div>
-      <div class="sub"><b>Плата вставлена в USB цього комп'ютера</b>
-        <div class="muted">Chrome або Edge на комп'ютері. ${window.isSecureContext && "serial" in navigator ? "" : `<span class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</span>`}</div>
-        <div><button class="primary" onclick="webFlash(this)" ${window.isSecureContext && "serial" in navigator ? "" : "disabled"}>Вибрати порт і прошити</button></div></div>
+      <div class="sub"><b>Плата вставлена в USB ${APP ? "телефона (через OTG-перехідник)" : "цього комп'ютера"}</b>
+        <div class="muted">${APP ? "" : "Chrome або Edge на комп'ютері. "}${canUsb() ? "" : `<span class="status bad">Тут недоступно: браузер дозволяє USB лише на захищеній адресі — відкрий панель через <code>${esc((admin.hub || {}).relay || "https://iot-hub….workers.dev")}</code> або на самій Pi.</span>`}</div>
+        <div><button class="primary" onclick="webFlash(this)" ${canUsb() ? "" : "disabled"}>${APP ? "Прошити" : "Вибрати порт і прошити"}</button></div></div>
       <div id="flProg" class="muted"></div></div>
 
     <div class="card"><h3>Додати розетку Tuya</h3><div class="muted">Local key розетки дає хмара Tuya: iot.tuya.com → Cloud → твій проєкт → Access ID і Access Secret (ті самі, що в додатку).</div>
@@ -1233,6 +1240,81 @@ function settingsView() {
         <label class="c"><input type="checkbox" id="conRootCb" ${conRoot ? "" : "disabled"}> root</label><button class="primary" id="conBtn" onclick="conRun()">Виконати</button></div>
       ${conOut != null ? `<pre class="out" id="conOut">${esc(conOut)}</pre>` : ""}</div></div>`;
 }
+
+// ---------------- додаток «Хаб» для Android (window.HubApp): мікрофон телефона, прошивка через USB-OTG,
+// сповіщення у фоні, віджети. У браузері APP = null і все працює як раніше.
+const APP = window.HubApp || null, appWait = new Map();
+let appInfo = null;
+const canUsb = () => !!APP || (window.isSecureContext && "serial" in navigator);
+function appCall(method, args = {}, timeout = 60000) {
+  return new Promise((resolve, reject) => {
+    const id = uid();
+    const t = setTimeout(() => { appWait.delete(id); reject(new Error("Додаток не відповів")); }, timeout);
+    appWait.set(id, { resolve, reject, t });
+    if (method === "usbWrite") APP.usbWrite(id, args.data, !!args.erase, args.board || "");
+    else APP.call(id, method, JSON.stringify(args));
+  });
+}
+window.hubAppReply = (id, ok, data) => {
+  const w = appWait.get(id); if (!w) return;
+  appWait.delete(id); clearTimeout(w.t);
+  ok ? w.resolve(data || {}) : w.reject(new Error((data && data.error) || "Помилка"));
+};
+window.hubAppEvent = (e) => { if (e.t === "flash") flashProgress(e.text, e.pct); };
+// кнопка «Назад» телефона: спершу закрити відкрите в панелі, а вже потім вийти
+window.hubAppBack = () => {
+  if (view.key || view.rule || view.thermo || view.sched) { go(view.tab); return true; }
+  if (view.tab !== "dev") { go("dev"); return true; }
+  return false;
+};
+async function appMic() {
+  if (mic.state === "rec") { appCall("micStop").catch(() => {}); return; }
+  if (mic.state === "busy") return;
+  micSet("rec");
+  try { const r = await appCall("mic", {}, 20000); micSend(r.pcm); }
+  catch (e) { micSet("idle"); toast(e.message); }
+}
+async function appFlash(btn, fw) {
+  const erase = $("flErase").checked;
+  btn.disabled = true;
+  try {
+    flashProgress("Шукаю плату на USB телефона…");
+    const r = await appCall("usbOpen", {}, 90000);
+    const chip = r.chip;
+    let board = CHIP_BOARD[chip];
+    if (!board) throw new Error("Непідтримувана плата: " + chip);
+    if (board === "esp8266" && fw !== "voice" && confirm("Це ESP-01 / ESP-01S (1 МБ флешу)?\nOK — так, ESP-01; Скасувати — Wemos D1 mini / NodeMCU (4 МБ)")) board = "esp01";
+    if (fw === "voice") {
+      if (board !== "esp32s3" && board !== "esp32c3") throw new Error("Голосова прошивка лише для ESP32-S3 або ESP32-C3, а під'єднано " + chip);
+      board = "voice-" + board;
+    }
+    if (!confirm(`Знайдено ${chip}. Прошити${fw === "voice" ? " голосову прошивку" : ""}?${erase ? " Старі налаштування на платі буде стерто." : ""}`)) return;
+    const bin = await fetchFw(board);
+    flashProgress("Прошиваю…", 20);
+    await appCall("usbWrite", { data: btoa(bin), erase, board: board.replace("voice-", "") }, 600000);
+    flashProgress(FLASH_DONE(fw, board), 100);
+  } catch (e) {
+    flashProgress("Помилка: " + (e.message || e));
+  } finally {
+    btn.disabled = false;
+    appCall("usbClose").catch(() => {});
+  }
+}
+function appCard() {
+  if (!APP) return "";
+  if (!appInfo) { appCall("info").then((i) => { appInfo = i; if (view.tab === "set") softRender(); }).catch(() => {}); return ""; }
+  const via = appInfo.via === "lan" ? "напряму в домашній мережі" : appInfo.via === "relay" ? "через ретранслятор (поза домом)" : "";
+  return `<div class="card"><h3>Додаток на телефоні</h3>
+    <div class="muted">Версія ${esc(appInfo.version)}${via ? " · " + via : ""}</div>
+    <label class="c"><input type="checkbox" ${appInfo.notify ? "checked" : ""} onchange="appSetNotify(this)"> сповіщення у фоні (правила, термостати, розклади) і живі віджети</label>
+    <div class="muted">Віджети: довге натискання на робочому столі → Віджети → «Хаб».</div>
+    <div class="row"><button onclick="appForget()">Підключити інший хаб</button></div></div>`;
+}
+async function appSetNotify(el) {
+  try { await appCall("setNotify", { on: el.checked }); appInfo.notify = el.checked; } catch (e) { toast(e.message); el.checked = !el.checked; }
+}
+function appForget() { if (confirm("Від'єднати телефон від цього хаба? Потім треба буде знову ввести адресу й PIN.")) appCall("forget").catch((e) => toast(e.message)); }
+
 // ---------------- прошивка через USB
 let usbPortList = null;
 function flashProgress(text, pct) {
@@ -1261,6 +1343,7 @@ async function fetchFw(board) {
   return parts.join("");
 }
 async function webFlash(btn, fw) {
+  if (APP) return appFlash(btn, fw);
   const erase = $("flErase").checked;
   let transport;
   btn.disabled = true;

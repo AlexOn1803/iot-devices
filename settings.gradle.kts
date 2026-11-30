@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "iot-devices"
 include(":app")
+include(":hubapp")

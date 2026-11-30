@@ -1,0 +1,9 @@
+<resources>
+    <color name="bg">#FFF3F4F7</color>
+    <color name="launcher_bg">#FF2B1A07</color>
+    <color name="w_bg">#F01A1D24</color>
+    <color name="w_text">#FFEEF0F4</color>
+    <color name="w_sub">#FF9AA1AD</color>
+    <color name="w_on">#FF2FBF71</color>
+    <color name="w_off">#FF3A3F4B</color>
+</resources>

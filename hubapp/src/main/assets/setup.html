@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Хаб</title>
+<style>
+  :root { --bg: #0f1115; --card: #1a1d24; --card2: #222632; --line: #2b303c; --text: #eef0f4; --sub: #9aa1ad; --accent: #7aa2ff; --warn: #ff6b6b; }
+  @media (prefers-color-scheme: light) { :root { --bg: #f3f4f7; --card: #fff; --card2: #eef0f5; --line: #e2e5ec; --text: #15171c; --sub: #5d6470; } }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, Roboto, sans-serif; }
+  main { max-width: 440px; margin: 0 auto; padding: 32px 18px; }
+  h1 { font-size: 26px; margin: 8px 0 4px; }
+  .muted { color: var(--sub); font-size: 14px; }
+  .card { background: var(--card); border-radius: 18px; padding: 16px; margin-top: 16px; }
+  label { display: block; margin-top: 12px; font-size: 14px; color: var(--sub); }
+  input { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card2); color: var(--text); font-size: 17px; }
+  #pin { font: 22px/1 monospace; letter-spacing: 6px; }
+  button { margin-top: 14px; padding: 12px 16px; border-radius: 12px; border: 0; background: var(--card2); color: var(--text); font-size: 16px; }
+  button.primary { background: var(--accent); color: #fff; width: 100%; }
+  button:disabled { opacity: .5; }
+  .hub { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; margin-top: 8px; border-radius: 12px; background: var(--card2); }
+  .err { color: var(--warn); margin-top: 10px; min-height: 1em; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <section id="offline" hidden>
+    <h1>Хаб недоступний</h1>
+    <div class="muted" id="offErr"></div>
+    <div class="card">
+      <div class="muted">Перевір, що телефон в інтернеті (або в домашній Wi-Fi) і що Raspberry Pi увімкнена.</div>
+      <button class="primary" onclick="retry(this)">Спробувати ще</button>
+      <button onclick="showForm()">Підключити інший хаб</button>
+    </div>
+  </section>
+
+  <section id="form">
+    <h1>Підключити хаб</h1>
+    <div class="muted">Додаток показує панель твого хаба на Raspberry Pi: удома — напряму, поза домом — через ретранслятор.</div>
+    <div class="card">
+      <button onclick="find(this)">Знайти хаб у домашній мережі</button>
+      <div id="found"></div>
+      <label>Адреса хаба
+        <input id="addr" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="192.168.0.10 або https://iot-hub….workers.dev">
+      </label>
+      <label>PIN (той самий, що для входу у веб-панель)
+        <input id="pin" inputmode="numeric" autocomplete="off">
+      </label>
+      <div class="muted" style="margin-top:6px">Удома в перші 15 хв після запуску хаба можна без PIN. PIN показує <code>sudo iot-hub-pin</code> на Pi.</div>
+      <button class="primary" id="go" onclick="connectHub(this)">Підключити</button>
+      <div class="err" id="err"></div>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const wait = new Map();
+let seq = 1;
+function appCall(method, args = {}, timeout = 60000) {
+  return new Promise((resolve, reject) => {
+    if (!window.HubApp) return reject(new Error("Ця сторінка працює лише в додатку"));
+    const id = "s" + seq++;
+    const t = setTimeout(() => { wait.delete(id); reject(new Error("Немає відповіді")); }, timeout);
+    wait.set(id, { resolve, reject, t });
+    HubApp.call(id, method, JSON.stringify(args));
+  });
+}
+window.hubAppReply = (id, ok, data) => {
+  const w = wait.get(id); if (!w) return;
+  wait.delete(id); clearTimeout(w.t);
+  ok ? w.resolve(data || {}) : w.reject(new Error((data && data.error) || "Помилка"));
+};
+window.hubAppBack = () => false;
+
+async function find(btn) {
+  btn.disabled = true; $("found").innerHTML = `<div class="muted" style="margin-top:8px">Шукаю…</div>`;
+  try {
+    const r = await appCall("discover", {}, 30000);
+    $("found").innerHTML = r.hubs.length
+      ? r.hubs.map((h) => `<div class="hub"><div><b>${esc(h.name || "Хаб")}</b><div class="muted">${esc(h.host)}:${h.port}</div></div><button onclick="pick('${esc(h.host)}',${h.port})">Вибрати</button></div>`).join("")
+      : `<div class="muted" style="margin-top:8px">Не знайшов. Введи IP Raspberry Pi вручну (він є в налаштуваннях роутера) або адресу ретранслятора.</div>`;
+  } catch (e) { $("found").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  btn.disabled = false;
+}
+function pick(host, port) { $("addr").value = port && port !== 8380 ? host + ":" + port : host; $("pin").focus(); }
+
+async function connectHub(btn) {
+  $("err").textContent = "";
+  btn.disabled = true; btn.textContent = "Підключаюсь…";
+  try { await appCall("connect", { address: $("addr").value, pin: $("pin").value }, 30000); }
+  catch (e) { $("err").textContent = e.message; }
+  btn.disabled = false; btn.textContent = "Підключити";
+}
+$("pin").addEventListener("keydown", (e) => { if (e.key === "Enter") $("go").click(); });
+
+async function retry(btn) { btn.disabled = true; try { await appCall("retry"); } catch (e) { /* ок */ } btn.disabled = false; }
+function showForm() { $("offline").hidden = true; $("form").hidden = false; }
+
+(async () => {
+  let info = {};
+  try { info = await appCall("info", {}, 5000); } catch (e) { /* ок */ }
+  if (location.hash === "#offline" && info.configured) {
+    $("offline").hidden = false; $("form").hidden = true;
+    $("offErr").textContent = (info.name ? info.name + ": " : "") + (info.error || "немає зв'язку");
+  }
+  const a = info.lan ? info.lan.replace("http://", "").replace(/:8380$/, "") : info.relay || "";
+  if (a) $("addr").value = a;
+})();
+</script>
+</body>
+</html>

@@ -39,11 +39,14 @@ jobs:
         run: |
           ./gradlew --no-daemon assembleRelease
           cp app/build/outputs/apk/release/app-release.apk iot-devices.apk
+          cp hubapp/build/outputs/apk/release/hubapp-release.apk hub-app.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: iot-devices.apk
+          path: |
+            iot-devices.apk
+            hub-app.apk
 
       - name: Upload test report on failure
         if: failure()
@@ -244,7 +247,8 @@ jobs:
             --latest \
             --notes "Автоматична збірка з коміту ${{ github.sha }}.
 
-          - **iot-devices.apk** — додаток для Android.
+          - **hub-app.apk** — новий додаток «Хаб» для Android: панель хаба + віджети, сповіщення, прошивка по USB-OTG, мікрофон.
+          - **iot-devices.apk** — старий додаток для Android.
           - **iot-<плата>-full.bin** — прошивка для першого запису по USB з адреси 0x0 (додаток прошиває сам через USB-OTG).
           - **iot-<плата>-ota.bin** — для оновлення по Wi-Fi.
           - Плати: esp32c3, esp32, esp32s3, esp32s2, esp8266 (Wemos D1 mini, NodeMCU), esp01 (ESP-01/01S).
@@ -269,13 +273,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           mv out/iot-devices.apk out/iot-devices-beta.apk
+          mv out/hub-app.apk out/hub-app-beta.apk
           # прошивки плат теж у беті — бета-додаток оновлює плати саме звідси
           echo '{"fw":"1.0.${{ github.run_number }}","app":"1.0.${{ github.run_number }}","voice":"'"$(cat out/voice-version.txt)"'","boards":["esp32c3","esp32","esp32s3","esp32s2","esp8266","esp01"]}' > out/version.json
           gh release delete beta --yes --cleanup-tag || true
-          gh release create beta out/iot-devices-beta.apk out/*.bin out/version.json \
+          gh release create beta out/iot-devices-beta.apk out/hub-app-beta.apk out/*.bin out/version.json \
             --target ${{ github.sha }} --prerelease --latest=false \
             --title "IoT Devices BETA (збірка ${{ github.run_number }})" \
             --notes "Бета-версія з гілки dev (коміт ${{ github.sha }}). Встановлюється поверх стабільної, дані зберігаються.
+
+          - **hub-app-beta.apk** — новий додаток «Хаб» (ставиться поруч зі старим).
+          - **iot-devices-beta.apk** — старий додаток.
 
           Повернутись на стабільну: видалити додаток і встановити iot-devices.apk з релізу latest (Android не дозволяє ставити старішу версію поверх новішої)."
           # новіші версії gh інколи лишають реліз чернеткою — публікуємо явно
