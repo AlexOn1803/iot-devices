@@ -454,6 +454,10 @@ def ess_action(action: str, params: list) -> str:
     return "&action=" + action + "".join("&%s=%s" % (k, urllib.parse.quote_plus(str(v))) for k, v in params)
 
 
+class EssNetError(IOError):
+    """Хмара SmartESS не відповіла (мережа/таймаут) — перелогінюватись марно."""
+
+
 def sha1(s: str) -> str:
     return hashlib.sha1(s.encode()).hexdigest()
 
@@ -463,9 +467,21 @@ class InverterWorker:
         self.hub = hub
         self.acc = acc
         self.token = None
+        self.last = {}          # sn -> (points, at): останні отримані дані — лишаються на картці, якщо хмара не відповідає
+        self.logged = {}        # sn -> текст останньої помилки в журналі (щоб не писати те саме щохвилини)
         self.task = asyncio.get_event_loop().create_task(self.run())
 
     async def request(self, s, action, params, auth=False):
+        """Запит до хмари SmartESS; якщо сервер не відповів (він часто «зависає»), ще дві спроби."""
+        for attempt in range(3):
+            try:
+                return await self._request(s, action, params, auth)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                if attempt == 2:
+                    raise EssNetError("хмара SmartESS не відповідає (%s)" % (type(e).__name__,)) from e
+                await asyncio.sleep(3 + attempt * 3)
+
+    async def _request(self, s, action, params, auth=False):
         base, _, _ = ESS_SERVERS.get(self.acc.get("server", "DESS"), ESS_SERVERS["DESS"])
         salt = str(now_ms())
         act = ess_action(action, params)
@@ -477,7 +493,11 @@ class InverterWorker:
             url = "%s?sign=%s&salt=%s&token=%s%s" % (base, sign, salt, self.token[0], act)
         # encoded=True: не розкодовувати %40 тощо — сервер перевіряє підпис саме по цих байтах
         async with s.get(yarl.URL(url, encoded=True)) as r:
+            if r.status >= 500:
+                raise aiohttp.ClientResponseError(r.request_info, r.history, status=r.status)
             j = await r.json(content_type=None)
+        if not isinstance(j, dict):
+            raise IOError("SmartESS: незрозуміла відповідь")
         if j.get("err", 0) != 0:
             raise IOError("SmartESS: %s" % (j.get("desc") or j.get("err")))
         return j
@@ -491,28 +511,47 @@ class InverterWorker:
         self.token = (j["dat"]["token"], j["dat"]["secret"])
 
     async def run(self):
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as s:
             while True:
-                for d in self.acc.get("devices", []):
-                    key = "inv:" + d["sn"]
-                    try:
-                        if not self.token:
-                            await self.login(s)
-                        params = [("pn", d["pn"]), ("devcode", d["devcode"]), ("devaddr", d["devaddr"]),
-                                  ("sn", d["sn"]), ("i18n", "en")]
-                        try:
-                            j = await self.request(s, "queryDeviceLastData", params)
-                        except IOError:
-                            await self.login(s)
-                            j = await self.request(s, "queryDeviceLastData", params)
-                        pts = [{"title": p.get("title", ""), "val": p.get("val", ""), "unit": p.get("unit", "")}
-                               for p in (j.get("dat") or []) if isinstance(p, dict)]
-                        self.hub.emit(key, {"kind": "inv", "online": True, "points": pts, "at": now_ms()})
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        self.hub.emit(key, {"kind": "inv", "online": False, "error": str(e), "at": now_ms()})
+                await self.poll(s)
                 await asyncio.sleep(60)
+
+    async def poll(self, s):
+        """Один прохід: свіжі дані з усіх інверторів акаунта."""
+        for d in self.acc.get("devices", []):
+            key = "inv:" + d["sn"]
+            try:
+                if not self.token:
+                    await self.login(s)
+                params = [("pn", d["pn"]), ("devcode", d["devcode"]), ("devaddr", d["devaddr"]),
+                          ("sn", d["sn"]), ("i18n", "en")]
+                try:
+                    j = await self.request(s, "queryDeviceLastData", params)
+                except EssNetError:
+                    raise
+                except IOError:
+                    await self.login(s)
+                    j = await self.request(s, "queryDeviceLastData", params)
+                pts = [{"title": p.get("title", ""), "val": p.get("val", ""), "unit": p.get("unit", "")}
+                       for p in (j.get("dat") or []) if isinstance(p, dict)]
+                if not pts:
+                    raise IOError("SmartESS не повернула показників (інвертор не на зв'язку з хмарою?)")
+                at = now_ms()
+                self.last[d["sn"]] = (pts, at)
+                if self.logged.pop(d["sn"], None):
+                    log.info("інвертор %s: дані знову йдуть", d["sn"])
+                self.hub.emit(key, {"kind": "inv", "online": True, "points": pts, "at": at})
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                err = str(e) or type(e).__name__
+                if self.logged.get(d["sn"]) != err:
+                    log.warning("інвертор %s: %s", d["sn"], err)
+                    self.logged[d["sn"]] = err
+                # останні дані лишаються видимими (правила їх не беруть: online=False)
+                pts, at = self.last.get(d["sn"], ([], 0))
+                self.hub.emit(key, {"kind": "inv", "online": False, "error": err, "at": now_ms(),
+                                    "points": pts, "dataAt": at})
 
 
 # ---------------------------------------------------------------- хаб

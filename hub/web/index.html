@@ -425,7 +425,9 @@ function compVal(cp) {
 function statusLine(key) {
   const st = states[key], online = st && st.online;
   const ago = st && st.at ? Math.round((Date.now() - st.at) / 60000) : null;
-  return `<div class="status ${online ? "" : "bad"}">${!st ? "чекаю даних…" : online ? (ago > 5 ? `оновлено ${ago} хв тому` : (st.via === "mqtt" ? "MQTT на Pi" : st.via === "http" ? "Wi-Fi → Pi" : "")) : esc(st.error || "не на зв'язку")}</div>`;
+  // інвертор: хмара не відповіла — показуємо останні дані й коли вони були
+  const old = st && !online && st.dataAt ? " · показано дані від " + new Date(st.dataAt).toLocaleTimeString("uk-UA", { hour: "2-digit", minute: "2-digit" }) : "";
+  return `<div class="status ${online ? "" : "bad"}">${!st ? "чекаю даних…" : online ? (ago > 5 ? `оновлено ${ago} хв тому` : (st.via === "mqtt" ? "MQTT на Pi" : st.via === "http" ? "Wi-Fi → Pi" : "")) : esc((st.error || "не на зв'язку") + old)}</div>`;
 }
 function renderCard(key) {
   const c = document.getElementById("c_" + key); if (!c) return;
