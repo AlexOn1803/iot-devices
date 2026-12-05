@@ -261,7 +261,7 @@ function invSummary(pts) {
   const ml = String(modeRaw || "").toLowerCase();
   const mode = !modeRaw ? null : /line|grid|bypass/.test(ml) ? "Від мережі" : /battery/.test(ml) ? "Від батареї" : /standby/.test(ml) ? "Очікування" : /fault/.test(ml) ? "Аварія" : /charg/.test(ml) ? "Заряд" : modeRaw;
   return { pv, soc: n("battery capacity", "soc", "state of charge", "battery soc", "bms soc"),
-    load: w("output active power", "ac output active power", "active power", "load power", "load active power"),
+    load: w("output active power", "ac output active power", "active power", "load power", "load active power", "output apparent power", "ac output apparent power"),  // немає активної — повна (ВА)
     loadPct: n("ac output load", "load percent", "output load percent", "load percentage", "output load"),
     bv, batt, gridV, grid: gridV == null ? null : gridV > 100, mode };
 }

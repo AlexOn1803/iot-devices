@@ -101,7 +101,8 @@ def inverter_summary(points: list) -> dict:
             mode = mode_ua(str(m[k]["val"]))
             break
     return {
-        "pv": pv, "load": w("output active power", "ac output active power", "active power", "load power", "load active power"),
+        "pv": pv, "load": w("output active power", "ac output active power", "active power", "load power", "load active power",
+              "output apparent power", "ac output apparent power"),
         "loadPct": num("ac output load", "load percent", "output load percent", "load percentage", "output load"),
         "soc": num("battery capacity", "soc", "state of charge", "battery soc", "bms soc"),
         "bv": bv, "batt": bw, "gridV": grid_v, "grid": (grid_v > 100) if grid_v is not None else None,
