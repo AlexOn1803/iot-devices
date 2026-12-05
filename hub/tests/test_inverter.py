@@ -20,7 +20,11 @@ def check(name, cond):
     ok = ok and bool(cond)
 
 
-MODE = {"hang": 0, "logins": 0, "data": 0}
+MODE = {"hang": 0, "logins": 0, "data": 0, "broken": False}
+SP = {"gts": "2026-12-05 12:00:00", "pars": {
+    "bt_": [{"id": "bt_battery_capacity", "par": "Battery Capacity", "val": "64", "unit": "%"}],
+    "pv_": [{"id": "pv_output_power", "par": "PV Power", "val": "850", "unit": "W"}],
+    "gd_": [{"id": "gd_grid_voltage", "par": "Grid Voltage", "val": "228.4", "unit": "V"}]}}
 POINTS = [{"title": "Battery Capacity", "val": "87", "unit": "%"}, {"title": "PV Power", "val": "1200", "unit": "W"}]
 
 
@@ -34,7 +38,11 @@ async def api(req):
         return web.json_response({"err": 0, "dat": {"token": "tok", "secret": "sec"}})
     if act == "queryDeviceLastData":
         MODE["data"] += 1
+        if MODE["broken"]:        # так зараз відповідає хмара для інвертора користувача
+            return web.json_response({"err": 1, "desc": "ERR_SYSTEM_EXCEPTION"})
         return web.json_response({"err": 0, "dat": POINTS})
+    if act == "querySPDeviceLastData":
+        return web.json_response({"err": 0, "dat": SP})
     return web.json_response({"err": 1, "desc": "unknown"})
 
 
@@ -60,7 +68,7 @@ async def main():
            "devices": [{"sn": "SN1", "pn": "PN1", "devcode": 1, "devaddr": 1, "alias": "Інвертор"}]}
     hub = FakeHub()
     w = iothub.InverterWorker.__new__(iothub.InverterWorker)
-    w.hub, w.acc, w.token, w.last, w.logged = hub, acc, None, {}, {}
+    w.hub, w.acc, w.token, w.last, w.logged, w.action = hub, acc, None, {}, {}, {}
 
     import aiohttp
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=1)) as s:
@@ -87,6 +95,17 @@ async def main():
         check("останні дані лишились на картці", len(st.get("points", [])) == 2 and st.get("dataAt"))
         check("через мережу не перелогінюється", MODE["logins"] == logins)
         MODE["hang"] = 0
+
+        # 4) хмара: queryDeviceLastData → ERR_SYSTEM_EXCEPTION — дані беруться через querySPDeviceLastData
+        MODE["broken"] = True
+        await one_cycle(w, s)
+        st = hub.states.get("inv:SN1") or {}
+        titles = [p["title"] for p in st.get("points", [])]
+        check("ERR_SYSTEM_EXCEPTION — дані через запит для SP-інверторів (%s)" % ", ".join(titles),
+              st.get("online") and "Battery Capacity" in titles and "Grid Voltage" in titles)
+        n = MODE["data"]
+        await one_cycle(w, s)
+        check("наступного разу одразу робочий запит", MODE["data"] == n and hub.states["inv:SN1"].get("online"))
     await runner.cleanup()
 
 

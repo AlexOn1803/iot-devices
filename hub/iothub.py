@@ -454,6 +454,35 @@ def ess_action(action: str, params: list) -> str:
     return "&action=" + action + "".join("&%s=%s" % (k, urllib.parse.quote_plus(str(v))) for k, v in params)
 
 
+# останні дані інвертора: звичайний запит і запит для «накопичувальних» інверторів (SP) —
+# хмара інколи відповідає ERR_SYSTEM_EXCEPTION на перший, а другий працює
+ESS_LAST_DATA = ("queryDeviceLastData", "querySPDeviceLastData")
+
+
+def ess_points(dat) -> list:
+    """Показники з відповіді хмари: [{title,val,unit}] (queryDeviceLastData) або
+    {"pars": {"gd_": [{par,val,unit}], "bt_": […], …}} (querySPDeviceLastData)."""
+    out, seen = [], set()
+
+    def walk(x):
+        if isinstance(x, list):
+            for i in x:
+                walk(i)
+        elif isinstance(x, dict):
+            title = x.get("title") or x.get("par") or x.get("name")
+            if title and "val" in x and not isinstance(x.get("val"), (dict, list)):
+                if title not in seen:
+                    seen.add(title)
+                    out.append({"title": str(title), "val": "" if x.get("val") is None else x.get("val"),
+                                "unit": x.get("unit") or ""})
+                return
+            for v in x.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+    walk(dat)
+    return out
+
+
 class EssNetError(IOError):
     """Хмара SmartESS не відповіла (мережа/таймаут) — перелогінюватись марно."""
 
@@ -469,6 +498,7 @@ class InverterWorker:
         self.token = None
         self.last = {}          # sn -> (points, at): останні отримані дані — лишаються на картці, якщо хмара не відповідає
         self.logged = {}        # sn -> текст останньої помилки в журналі (щоб не писати те саме щохвилини)
+        self.action = {}        # sn -> запит, яким востаннє вдалося взяти дані
         self.task = asyncio.get_event_loop().create_task(self.run())
 
     async def request(self, s, action, params, auth=False):
@@ -502,6 +532,27 @@ class InverterWorker:
             raise IOError("SmartESS: %s" % (j.get("desc") or j.get("err")))
         return j
 
+    async def last_data(self, s, sn, params):
+        """Показники інвертора: спершу запит, що спрацював минулого разу, далі інші."""
+        order = sorted(ESS_LAST_DATA, key=lambda a: a != self.action.get(sn, ESS_LAST_DATA[0]))
+        errs = []
+        for action in order:
+            try:
+                j = await self.request(s, action, params)
+            except EssNetError:
+                raise
+            except IOError as e:
+                errs.append(str(e))
+                continue
+            pts = ess_points(j.get("dat"))
+            if pts:
+                if self.action.get(sn) != action:
+                    log.info("інвертор %s: дані через %s (%d показників)", sn, action, len(pts))
+                    self.action[sn] = action
+                return pts
+            errs.append("SmartESS не повернула показників")
+        raise IOError("; ".join(dict.fromkeys(errs)))
+
     async def login(self, s):
         _, action, source = ESS_SERVERS.get(self.acc.get("server", "DESS"), ESS_SERVERS["DESS"])
         j = await self.request(s, action, [
@@ -526,16 +577,12 @@ class InverterWorker:
                 params = [("pn", d["pn"]), ("devcode", d["devcode"]), ("devaddr", d["devaddr"]),
                           ("sn", d["sn"]), ("i18n", "en")]
                 try:
-                    j = await self.request(s, "queryDeviceLastData", params)
+                    pts = await self.last_data(s, d["sn"], params)
                 except EssNetError:
                     raise
                 except IOError:
-                    await self.login(s)
-                    j = await self.request(s, "queryDeviceLastData", params)
-                pts = [{"title": p.get("title", ""), "val": p.get("val", ""), "unit": p.get("unit", "")}
-                       for p in (j.get("dat") or []) if isinstance(p, dict)]
-                if not pts:
-                    raise IOError("SmartESS не повернула показників (інвертор не на зв'язку з хмарою?)")
+                    await self.login(s)          # можливо, протух вхід — ще раз після перелогіну
+                    pts = await self.last_data(s, d["sn"], params)
                 at = now_ms()
                 self.last[d["sn"]] = (pts, at)
                 if self.logged.pop(d["sn"], None):
