@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <vector>
+#include <algorithm>
 
 namespace rfc {
 
@@ -67,6 +68,41 @@ inline bool same(const Code& a, const Code& b) {
   if (a.raw.size() != b.raw.size() || a.raw.empty()) return false;
   for (size_t i = 0; i + 1 < a.raw.size(); i++) if (!approx(a.raw[i], b.raw[i])) return false;
   return true;   // останню паузу (між повтореннями) не порівнюємо
+}
+
+inline uint16_t median(std::vector<uint16_t> v) {
+  if (v.empty()) return 0;
+  std::sort(v.begin(), v.end());
+  size_t n = v.size();
+  return n % 2 ? v[n / 2] : (uint16_t)(((uint32_t)v[n / 2 - 1] + v[n / 2]) / 2);
+}
+
+inline uint16_t medianOf(const std::vector<Code>& v, uint16_t Code::*f) {
+  std::vector<uint16_t> x;
+  for (const Code& k : v) x.push_back(k.*f);
+  return median(x);
+}
+
+/**
+ * Точніший сигнал із кількох однакових посилок: медіана кожної тривалості.
+ * Одна «криво» прийнята посилка (перешкода, автопідсилення ще не встановилось) не зсуває результат.
+ * Усі посилки мають бути same() з першою.
+ */
+inline Code merge(const std::vector<Code>& v) {
+  if (v.empty()) return Code();
+  Code c = v[0];
+  if (v.size() < 2) return c;
+  if (c.b) {
+    c.s = medianOf(v, &Code::s); c.l = medianOf(v, &Code::l);
+    c.p = medianOf(v, &Code::p); c.g = medianOf(v, &Code::g);
+  } else {
+    for (size_t i = 0; i < c.raw.size(); i++) {
+      std::vector<uint16_t> x;
+      for (const Code& k : v) if (i < k.raw.size()) x.push_back(k.raw[i]);
+      c.raw[i] = median(x);
+    }
+  }
+  return c;
 }
 
 /** Тривалості для передавача: h, l, h, l, …, остання — пауза між повтореннями. */

@@ -99,6 +99,44 @@ int main() {
   rfc::Code o = qx; o.code ^= 1 << 3;
   check("інший код — не той самий", !rfc::same(o, qx));
 
+  // 9) кілька посилок → медіана: одна спотворена посилка не зсуває таймінги
+  {
+    std::vector<rfc::Code> v;
+    uint16_t ss[] = {40, 30, 34, 70, 32}, gg[] = {1500, 1480, 9000, 1510, 1490};
+    for (int i = 0; i < 5; i++) { rfc::Code c = qx; c.s = ss[i]; c.g = gg[i]; v.push_back(c); }
+    rfc::Code m = rfc::merge(v);
+    check("медіана: викид у короткому імпульсі й паузі не впливає", m.s == 34 && m.g == 1500 && m.code == qx.code);
+    rfc::Code r1 = ppmc, r2 = ppmc, r3 = ppmc;
+    r1.raw[0] = 280; r2.raw[0] = 330; r3.raw[0] = 900;
+    check("медіана для сирого запису — по кожній тривалості", rfc::merge({r1, r2, r3}).raw[0] == 330);
+    check("одна посилка — без змін", rfc::merge({qx}).s == qx.s);
+  }
+
+  // 10) як на платі під час навчання: усі розпізнані посилки одного натискання → медіана ближча до правди
+  {
+    rfc::Code truth;
+    rfc::preset("ev1527", truth);
+    truth.s = 300; truth.l = 900; truth.p = 1200; truth.g = 9300;
+    rfc::newId(truth, 0x3C3C3);
+    rfc::durations(truth, tx);
+    rfc::Decoder dd;
+    std::vector<rfc::Code> got5;
+    rfc::Code c;
+    for (int r = 0; r < 7; r++)
+      for (size_t i = 0; i < tx.size(); i++) {
+        int v = jit(tx[i], 80);
+        if (r == 3 && i == tx.size() - 1) v = 20000;          // одна дуже довга пауза
+        if (dd.feed(i % 2 == 0, (uint16_t)v, c)) got5.push_back(c);
+      }
+    rfc::Code m = rfc::merge(got5);
+    int worstG = 0;
+    for (auto& k : got5) worstG = std::max(worstG, abs((int)k.g - (int)truth.g));
+    printf("     посилок %zu, s=%u l=%u p=%u g=%u (найгірша пауза ±%d)\n", got5.size(), m.s, m.l, m.p, m.g, worstG);
+    check("навчання: зібрано кілька посилок", got5.size() >= 4);
+    check("навчання: медіана близька до справжніх таймінгів",
+          abs((int)m.s - 300) <= 30 && abs((int)m.l - 900) <= 40 && abs((int)m.p - 1200) <= 40 && abs((int)m.g - 9300) <= 120 && m.code == truth.code);
+  }
+
   printf(ok ? "\nALL OK\n" : "\nFAILED\n");
   return ok ? 0 : 1;
 }

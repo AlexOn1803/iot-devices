@@ -370,6 +370,13 @@ static bool rename(int k, const String& n) {
 
 // ---------------- навчання й прослуховування
 
+// Навчання: не перша-ліпша посилка, а кілька однакових (до LEARN_MAX), поки пульт їх повторює
+// чи поки натискають ще раз; таймінги — медіана, тож одна спотворена посилка не псує запис.
+static const size_t LEARN_MAX = 8;
+static const uint32_t LEARN_QUIET = 1500;   // стільки мс без нових посилок — запис завершено
+static std::vector<rfc::Code> samples;
+static uint32_t sampleAt = 0;
+
 static void learnStart(const String& name, uint32_t now) {
   if (!present) { bump("Модуль CC1101 не відповідає"); return; }
   learnSt = L_WAIT;
@@ -377,42 +384,62 @@ static void learnStart(const String& name, uint32_t now) {
   learnUntil = now + 25000;
   learnAt = now;
   lastCodeAt = 0;
+  samples.clear();
   bump("Натисни кнопку на вимикачі чи пульті поруч з антеною");
   rxOff();
   updateRx();
 }
 
 static void learnStop() {
-  if (learnSt == L_WAIT) { learnSt = L_IDLE; bump("Скасовано"); }
+  if (learnSt == L_WAIT) { learnSt = L_IDLE; samples.clear(); bump("Скасовано"); }
   updateRx();
 }
 
 static void setListen(bool on) { wantListen = on; updateRx(); }
 
-/** Прийнятий сигнал. true — список сигналів змінився (треба зберегти). */
-static bool onCode(const rfc::Code& c, uint32_t now) {
+static void collect(const rfc::Code& c, uint32_t now) {
+  if (samples.empty()) {
+    int m = match(c);
+    if (m >= 0) { learnSt = L_SAME; learnAt = now; bump("Цей сигнал уже збережено: " + sigs[m].n); updateRx(); return; }
+  } else if (!rfc::same(c, samples[0])) {
+    return;                 // інший пульт поруч — не змішуємо
+  }
+  samples.push_back(c);
+  sampleAt = now;
+  bump("Чую сигнал, посилок: " + String((unsigned)samples.size()) + " — можна натиснути ще раз");
+}
+
+/** Зберегти зібране. true — список сигналів змінився. */
+static bool learnFinish(uint32_t now) {
+  rfc::Code c = rfc::merge(samples);
+  size_t n = samples.size();
+  samples.clear();
+  learnAt = now;
+  lastCode = c; lastCodeAt = now;   // хвіст того самого натискання не рахувати як «почуте»
+  if (sigs.size() >= MAX_SIGS) { learnSt = L_FAIL; bump("Уже " + String(MAX_SIGS) + " сигнали — видали непотрібні"); updateRx(); return false; }
+  Sig s;
+  s.n = learnName.length() ? learnName : freeName("Кнопка");
+  s.c = c;
+  sigs.push_back(s);
+  learnSt = L_GOT;
+  String m = "Збережено: " + s.n + " (" + codeText(c) + ", з " + String((unsigned)n) + " посилок)";
+  if (n < 3) m += ". Посилок мало — для точнішого запису видали сигнал і прочитай ще раз, натиснувши кнопку 2–3 рази";
+  bump(m);
+  updateRx();
+  return true;
+}
+
+/** Прийнятий сигнал. */
+static void onCode(const rfc::Code& c, uint32_t now) {
+  if (learnSt == L_WAIT) { collect(c, now); return; }
   // пульт повторює посилку багато разів — одне натискання = одна подія
-  if (lastCodeAt && now - lastCodeAt < 1500 && rfc::same(c, lastCode)) { lastCodeAt = now; return false; }
+  if (lastCodeAt && now - lastCodeAt < 1500 && rfc::same(c, lastCode)) { lastCodeAt = now; return; }
   lastCode = c;
   lastCodeAt = now;
   int m = match(c);
-  if (learnSt == L_WAIT) {
-    learnAt = now;
-    if (m >= 0) { learnSt = L_SAME; bump("Цей сигнал уже збережено: " + sigs[m].n); updateRx(); return false; }
-    if (sigs.size() >= MAX_SIGS) { learnSt = L_FAIL; bump("Уже " + String(MAX_SIGS) + " сигнали — видали непотрібні"); updateRx(); return false; }
-    Sig s;
-    s.n = learnName.length() ? learnName : freeName("Кнопка");
-    s.c = c;
-    sigs.push_back(s);
-    learnSt = L_GOT;
-    bump("Збережено: " + s.n + " (" + codeText(c) + ")");
-    updateRx();
-    return true;
-  }
   heard = m >= 0 ? sigs[m].n : codeText(c);
   heardCount++;
   seq++;
-  return false;
 }
 
 /** Викликати з loop(). true — список сигналів змінився. */
@@ -424,9 +451,11 @@ static bool service(uint32_t now) {
     uint16_t v = ring[rTail];
     rTail = (rTail + 1) % RING;
     rfc::Code c;
-    if (decoder.feed(v & 0x8000, v & 0x7FFF, c)) changed |= onCode(c, now);
+    if (decoder.feed(v & 0x8000, v & 0x7FFF, c)) onCode(c, now);
   }
-  if (learnSt == L_WAIT && (int32_t)(now - learnUntil) >= 0) {
+  if (learnSt == L_WAIT && !samples.empty() && (samples.size() >= LEARN_MAX || now - sampleAt >= LEARN_QUIET))
+    changed |= learnFinish(now);
+  if (learnSt == L_WAIT && samples.empty() && (int32_t)(now - learnUntil) >= 0) {
     learnSt = L_FAIL;
     learnAt = now;
     bump("Сигнал не впізнано за 25 с. Піднеси вимикач ближче до антени й натисни кілька разів");
