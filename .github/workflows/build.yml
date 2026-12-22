@@ -94,6 +94,7 @@ jobs:
           timeout 180 python3 hub/tests/test_server.py
           timeout 120 python3 hub/tests/test_admin.py
           timeout 120 python3 hub/tests/test_inverter.py
+          python3 hub/tests/test_rf.py
           python3 voice/tests/test_intents.py
           python3 voice/tests/test_adpcm.py
           timeout 60 python3 voice/tests/test_piled.py
@@ -121,6 +122,12 @@ jobs:
             ~/.platformio
             ~/.cache/pip
           key: pio-${{ matrix.board }}-${{ hashFiles('firmware/esp/platformio.ini') }}
+
+      - name: Radio 433 MHz codec test (on the build machine)
+        if: matrix.board == 'esp32c3'
+        run: |
+          g++ -std=c++17 -O2 -Wall -I firmware/esp/src firmware/esp/test/rf_codec_test.cpp -o rf_test
+          ./rf_test
 
       - name: Install PlatformIO
         run: pip install platformio esptool

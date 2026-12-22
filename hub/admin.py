@@ -854,7 +854,10 @@ class Admin:
                 except (TypeError, ValueError):
                     comp = -1
                 act = a.get("act") if a.get("act") in ("on", "off", "toggle") else "auto"
-                aliases.append({"say": say, "key": key, "comp": comp, "act": act})
+                al = {"say": say, "key": key, "comp": comp, "act": act}
+                if isinstance(a.get("sig"), str) and a["sig"].strip():
+                    al["sig"] = a["sig"].strip()[:40]     # радіосигнал 433 МГц на платі
+                aliases.append(al)
         wake = [str(w).strip().lower() for w in (v.get("wake") or ["джарвіс"]) if str(w).strip()][:5] or ["джарвіс"]
         self.data["voice"] = {"enabled": v.get("enabled", True) is not False, "aliases": aliases, "wake": wake,
                               "auto": v.get("auto") is True}

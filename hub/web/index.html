@@ -420,6 +420,7 @@ function compVal(cp) {
   if (cp.t === "thermo") v += cp.state === "on" ? "· гріє" : cp.state === "schedoff" ? "· за розкладом вимк." : "";
   if (cp.cd > 0) v += " ⏱ " + (cp.cd < 60 ? cp.cd + " с" : Math.ceil(cp.cd / 60) + " хв");
   if (cp.t === "ws2812" && cp.on) v += fxName(cp.fx || "none") + (cp.auto ? " · авто" : "");
+  if (cp.t === "rf433" && cp.sigs) v += cp.sigs.length + " сигн.";
   return v;
 }
 function statusLine(key) {
@@ -491,6 +492,8 @@ function espCompControl(key, c) {
       <div class="row"><label class="f">Яскравість<input type="range" min="1" max="255" value="${c.bri ?? 128}" onchange="espCmd('${k}',${c.i},{bri:Number(this.value)})"></label>
         <label class="f">Швидкість ${c.speed ?? 5}<input type="range" min="1" max="10" value="${c.speed ?? 5}" onchange="espCmd('${k}',${c.i},{speed:Number(this.value)})"></label>
         <label class="f" style="max-width:170px">Автоперемикання<select onchange="espCmd('${k}',${c.i},{auto:Number(this.value)})">${[[0, "вимкнено"], [10, "кожні 10 с"], [15, "кожні 15 с"], [30, "кожні 30 с"], [60, "щохвилини"], [300, "кожні 5 хв"], [900, "кожні 15 хв"]].map(([v, l]) => `<option value="${v}" ${(c.auto || 0) === v ? "selected" : ""}>${l}</option>`).join("")}${c.auto && ![0, 10, 15, 30, 60, 300, 900].includes(c.auto) ? `<option selected value="${c.auto}">кожні ${c.auto} с</option>` : ""}</select></label></div></div>`;
+  } else if (c.t === "rf433") {
+    ctl = rfBlock(key, c);
   } else if (c.t === "thermo") {
     ctl = `<label class="c"><input type="checkbox" ${c.enabled ? "checked" : ""} onchange="espCmd('${k}',${c.i},{enabled:this.checked})"> працює</label>
       <label class="f" style="max-width:110px">${c.mode === "cool" ? "увімк. від" : "увімк. до"}<input type="number" step="0.5" value="${c.onAt ?? ""}" onchange="espCmd('${k}',${c.i},{onAt:Number(this.value)})"></label>
@@ -499,6 +502,36 @@ function espCompControl(key, c) {
   }
   return `<div class="comp"><span class="label">${esc(c.name)} <span class="muted">${esc(compVal(c))}</span></span>${ctl}</div>`;
 }
+
+// ---------------- радіо 433 МГц: сигнали вимикачів і пультів, збережені на платі
+function rfBlock(key, c) {
+  const k = esc(key), i = c.i;
+  if (!c.sigs) return `<div class="muted" style="flex-basis:100%">${c.err ? esc(c.err) : "Онови прошивку плати — ця версія ще не знає радіомодуль."}</div>`;
+  if (!c.ok) return `<div class="status bad" style="flex-basis:100%">CC1101: ${esc(c.err || "модуль не відповідає")}</div>`;
+  const msg = c.learn === "wait"
+    ? `<div class="status">⏳ ${esc(c.msg || "Натисни кнопку")} <button class="small" onclick="espCmd('${k}',${i},{learn:false})">Скасувати</button></div>`
+    : c.msg ? `<div class="muted">${esc(c.msg)}</div>` : "";
+  const list = c.sigs.map((s, j) => `<div class="row" style="align-items:center;gap:6px"><span style="flex:1">${esc(s.n)} <span class="muted">${esc(s.c)}</span></span>
+      <button class="small primary" onclick="espCmd('${k}',${i},{send:${j}})">Надіслати</button>
+      <button class="small" title="Перейменувати" onclick="rfRename('${k}',${i},${j})">✎</button>
+      <button class="small danger" title="Видалити" onclick="rfDelete('${k}',${i},${j})">✕</button></div>`).join("") || `<div class="empty">Сигналів ще немає</div>`;
+  const tpl = c.sigs.map((s, j) => s.b >= 24 ? `<option value="${j}">як «${esc(s.n)}»</option>` : "").join("") +
+    `<option value="qx">шаблон QX-302/305 (не перевірено)</option><option value="ev1527">шаблон: звичайний пульт EV1527</option>`;
+  return `<div class="stack" style="gap:8px;flex-basis:100%">${list}${msg}
+    <div class="row" style="gap:6px;align-items:center"><button onclick="rfLearn('${k}',${i})">+ Прочитати з кнопки</button>
+      <select id="rfTpl_${i}" style="max-width:260px">${tpl}</select><button onclick="rfGen('${k}',${i})">+ Новий код</button></div>
+    <div class="muted">«Прочитати з кнопки» — натисни справжній вимикач біля антени, плата запам'ятає його сигнал. «Новий код» — ще один віртуальний вимикач:
+      переведи реле в режим прив'язки (кнопка на реле) і натисни «Надіслати».</div>
+    ${c.hc ? `<div class="muted">Останнє почуте в ефірі: <b>${esc(c.heard)}</b></div>` : ""}</div>`;
+}
+function rfSigs(key, i) { return (comps(key).find((x) => x.i === i) || {}).sigs || []; }
+function rfLearn(key, i) { const n = prompt("Назва сигналу (напр. «Світло кухня»). Порожньо — назву дасть плата:", ""); if (n !== null) espCmd(key, i, { learn: true, n: n.trim() }); }
+function rfGen(key, i) {
+  const v = ($("rfTpl_" + i) || {}).value || "qx", n = prompt("Назва нового вимикача (напр. «Світло спальня»):", "");
+  if (n !== null) espCmd(key, i, { gen: /^\d+$/.test(v) ? Number(v) : v, n: n.trim() });
+}
+function rfRename(key, i, j) { const s = rfSigs(key, i)[j]; const n = prompt("Нова назва:", s ? s.n : ""); if (n && n.trim()) espCmd(key, i, { ren: j, n: n.trim() }); }
+function rfDelete(key, i, j) { const s = rfSigs(key, i)[j]; if (confirm(`Видалити сигнал «${s ? s.n : j}» з плати?`)) espCmd(key, i, { del: j }); }
 
 function tuyaSettings(key) {
   const a = (admin && admin.devices || []).find((x) => x.key === key) || {}, dm = a.dps || {};
@@ -530,7 +563,10 @@ async function loadEsp(key) {
   try { const r = await call("esp_info", { key }, 20000); espInfo = Object.assign({}, espInfo, r.info, { latest: r.latest }); if (view.key === key) { const el = $("fwBox"); if (el) el.innerHTML = fwBlock(key); } } catch (e) { /* ок */ }
 }
 const COMP_TYPES = [["relay", "Реле"], ["button", "Кнопка"], ["pwm", "Світлодіод (PWM)"], ["ws2812", "Стрічка WS2812"], ["dht", "DHT11/DHT22"], ["ds18b20", "DS18B20"],
-  ["aht", "AHT10/AHT20"], ["bme", "BME280/BMP280"], ["sht21", "SHT21/HTU21"], ["analog", "Аналоговий вхід"], ["input", "Цифровий вхід"], ["thermo", "Термостат"], ["tuya", "Розетка Tuya"]];
+  ["aht", "AHT10/AHT20"], ["bme", "BME280/BMP280"], ["sht21", "SHT21/HTU21"], ["analog", "Аналоговий вхід"], ["input", "Цифровий вхід"], ["thermo", "Термостат"], ["tuya", "Розетка Tuya"], ["rf433", "Радіо 433 МГц (CC1101)"]];
+// піни CC1101 за замовчуванням: SCK, MISO, MOSI, CSN, GDO0 (не чіпають піни завантаження)
+const RF_PINS = { esp32c3: [4, 3, 7, 10, 1], esp32: [18, 19, 23, 5, 4], esp32s3: [12, 13, 11, 10, 9], esp32s2: [7, 9, 11, 12, 5], esp8266: [14, 12, 13, 4, 5] };
+function rfPins() { const p = RF_PINS[(espInfo || {}).board] || RF_PINS.esp32c3; return { sck: p[0], miso: p[1], mosi: p[2], cs: p[3], gdo0: p[4], rep: 8, listen: true }; }
 const typeLabel = (t) => (COMP_TYPES.find((x) => x[0] === t) || [t, t])[1];
 function espSettings(key) {
   const k = esc(key);
@@ -565,7 +601,7 @@ function addComp() {
   const t = $("newType").value, base = { t, name: typeLabel(t) };
   const pins = { relay: { pin: -1, inv: false, po: "off" }, button: { pin: -1, inv: true, pull: true, target: 0 }, pwm: { pin: -1, inv: false }, ws2812: { pin: -1, count: 30 },
     dht: { pin: -1, model: 22 }, ds18b20: { pin: -1 }, aht: { sda: 6, scl: 7 }, bme: { sda: 6, scl: 7 }, sht21: { sda: 6, scl: 7 }, analog: { pin: 0, inv: false, min: 0, max: 4095 },
-    input: { pin: -1, inv: false, pull: true }, thermo: { sensor: -1, target: 0, mode: "heat", onAt: 18, offAt: 19, enabled: true }, tuya: { dev: "", id: "", key: "", ip: "", ver: "3.3", dp: 1 } };
+    input: { pin: -1, inv: false, pull: true }, thermo: { sensor: -1, target: 0, mode: "heat", onAt: 18, offAt: 19, enabled: true }, tuya: { dev: "", id: "", key: "", ip: "", ver: "3.3", dp: 1 }, rf433: rfPins() };
   espCfg.comps = (espCfg.comps || []).concat([Object.assign(base, pins[t] || {})]); render();
 }
 function moveComp(i, dir) { const a = espCfg.comps, j = i + dir; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; render(); }
@@ -596,6 +632,11 @@ function compEditor(c, i, all) {
         `<div class="muted" style="flex-basis:100%">Розклад на платі: ${(c.sched || []).length ? (c.sched || []).map((p) => `${daysText(p.d)} з ${hhmm(p.t)} → ${p.x ? "вимк." : p.temp + " °C"}`).join("; ") : "немає"} <button class="small" onclick="editSched(${i})">Змінити розклад</button></div>`;
       break;
     case "tuya": f = `<label class="f">Розетка<select onchange="setC(${i},'dev',this.value)"><option value="">${c.id ? "(як зараз: " + esc(c.id.slice(-6)) + ")" : "— вибери —"}</option>${realDevices().filter((d) => d.kind === "tuya").map((d) => `<option value="${esc(d.key)}" ${c.dev === d.key ? "selected" : ""}>${esc(d.name)}</option>`).join("")}</select></label><div class="muted">Плата сама вмикатиме розетку по Wi-Fi (ключ розетки бере з хаба).</div>`; break;
+    case "rf433":
+      f = inp("sck", "SCK") + inp("miso", "MISO (SO)") + inp("mosi", "MOSI (SI)") + inp("cs", "CSN") + inp("gdo0", "GDO0") +
+        inp("rep", "Повторів посилки", "number", 'min="1" max="30"') + chk("listen", "слухати ефір (показувати натискання справжніх вимикачів)") +
+        `<div class="muted" style="flex-basis:100%">VCC модуля — лише на 3V3 (від 5 В згорить), GND — на GND. Антена ≈17,3 см. Сигнали (прочитати з кнопки, створити, надіслати, видалити) — у блоці пристрою вгорі, після «Зберегти на платі». На плату — один модуль.</div>`;
+      break;
     default: f = `<div class="muted">Цей тип редагується лише в додатку</div>`;
   }
   return `<div class="sub"><div class="row" style="align-items:center"><b style="flex:1">${esc(typeLabel(c.t))}</b><button class="small" onclick="moveComp(${i},-1)">↑</button><button class="small" onclick="moveComp(${i},1)">↓</button><button class="small danger" onclick="delComp(${i})">Видалити</button></div>
@@ -626,9 +667,10 @@ function invSettings(key) {
 
 // ------------------------------------------------------------------ правила
 const OPS = [["GT", ">"], ["GE", "≥"], ["LT", "<"], ["LE", "≤"], ["EQ", "="], ["NE", "≠"]];
-const ACTS = [["ON", "Увімкнути"], ["OFF", "Вимкнути"], ["TOGGLE", "Перемкнути"], ["ARM", "Активувати правило"], ["DISARM", "Деактивувати правило"], ["NOTIFY", "Сповіщення (у панелі)"]];
+const ACTS = [["ON", "Увімкнути"], ["OFF", "Вимкнути"], ["TOGGLE", "Перемкнути"], ["ARM", "Активувати правило"], ["DISARM", "Деактивувати правило"], ["NOTIFY", "Сповіщення (у панелі)"], ["RF", "Надіслати радіосигнал 433 МГц"]];
+const rfComp = (key) => comps(key).find((x) => x.t === "rf433");
 function condText(c) { const m = metricsOf(c.d).find((x) => x[0] === c.m); return `${nameOf(c.d)}: ${m ? m[1] : c.m} ${(OPS.find((o) => o[0] === c.op) || ["", "≥"])[1]} ${c.v}${m && m[2] ? " " + m[2] : ""}`; }
-function actText(a) { const l = (ACTS.find((x) => x[0] === a.t) || ["", a.t])[1]; if (["ON", "OFF", "TOGGLE"].includes(a.t)) { const cp = a.c >= 0 ? (comps(a.d).find((x) => x.i === a.c) || {}).name : null; return `${l.toLowerCase()} ${nameOf(a.d)}${cp ? " · " + cp : ""}`; } if (["ARM", "DISARM"].includes(a.t)) return `${l.toLowerCase()} «${(rules.find((r) => r.id === a.r) || {}).name || "?"}»`; return "сповіщення"; }
+function actText(a) { const l = (ACTS.find((x) => x[0] === a.t) || ["", a.t])[1]; if (["ON", "OFF", "TOGGLE"].includes(a.t)) { const cp = a.c >= 0 ? (comps(a.d).find((x) => x.i === a.c) || {}).name : null; return `${l.toLowerCase()} ${nameOf(a.d)}${cp ? " · " + cp : ""}`; } if (["ARM", "DISARM"].includes(a.t)) return `${l.toLowerCase()} «${(rules.find((r) => r.id === a.r) || {}).name || "?"}»`; if (a.t === "RF") return `надіслати «${a.s || "?"}» (${nameOf(a.d)})`; return "сповіщення"; }
 function ruleStatusText(r) { if (!r) return ""; return (r.needsArm ? (armed.includes(r.id) ? "● активне · " : "○ не активне · ") : "") + (r.enabled === false ? "вимкнено" : ((rstatus[r.id] || {}).text || "…")); }
 function rulesView() {
   return `<div class="page stack"><div class="card"><div class="head"><h3 style="flex:1">Правила «якщо → то»</h3><button class="primary" onclick="newRule()">+ Нове правило</button></div>
@@ -662,6 +704,10 @@ function ruleEditor() {
     if (["ON", "OFF", "TOGGLE"].includes(a.t)) {
       f = `<label class="f">Пристрій<select onchange="setD('actions.${i}.d',this.value);setD('actions.${i}.c',-1,true)">${devOptions(a.d, (d) => d.kind === "tuya" || d.kind === "esp")}</select></label>`;
       if ((dev(a.d) || {}).kind === "esp") f += `<label class="f">Що саме<select onchange="setD('actions.${i}.c',Number(this.value))"><option value="-1">перший вихід</option>${comps(a.d).filter((x) => OUT_TYPES.includes(x.t)).map((x) => `<option value="${x.i}" ${a.c === x.i ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>`;
+    } else if (a.t === "RF") {
+      const rc = rfComp(a.d);
+      f = `<label class="f">Плата з радіомодулем<select onchange="setD('actions.${i}.d',this.value);setD('actions.${i}.s','',true)">${devOptions(a.d, (d) => !!rfComp(d.key))}</select></label>` +
+        (rc ? `<label class="f">Сигнал<select onchange="setD('actions.${i}.s',this.value)"><option value="">—</option>${(rc.sigs || []).map((s) => `<option ${a.s === s.n ? "selected" : ""}>${esc(s.n)}</option>`).join("")}</select></label>` : "");
     } else if (["ARM", "DISARM"].includes(a.t)) f = `<label class="f">Правило<select onchange="setD('actions.${i}.r',this.value)"><option value="">—</option>${rules.filter((x) => x.id !== r.id).map((x) => `<option value="${esc(x.id)}" ${a.r === x.id ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>`;
     else f = `<label class="f">Текст<input value="${esc(a.x)}" oninput="setD('actions.${i}.x',this.value)"></label>`;
     return `<div class="sub"><div class="row"><label class="f" style="max-width:220px">Дія<select onchange="setD('actions.${i}.t',this.value,true)">${ACTS.map(([v, l]) => `<option value="${v}" ${a.t === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>${f}${r.actions.length > 1 ? `<button class="small danger" onclick="draft.actions.splice(${i},1);render()">✕</button>` : ""}</div></div>`;
@@ -1035,14 +1081,17 @@ const VOICE_FILLER = new Set(["будь", "ласка", "гей", "і", "й", "�
 const speakWords = (t) => String(t || "").toLowerCase().replace(/[’'ʼ`]/g, "").split(/[^\p{L}\p{N}_]+/u)
   .filter((w) => /^[а-щьюяєіїґ]+$/.test(w) && !VOICE_FILLER.has(w));
 // рядки «Своїх назв» для пристроїв, яких ще немає в списку (фраза — українські слова з назви)
+function voiceSetOut(i, v) { const a = voiceDraft.aliases[i], j = v.indexOf("|"); a.comp = Number(j < 0 ? v : v.slice(0, j)); if (j < 0) delete a.sig; else a.sig = v.slice(j + 1); }
 function voiceAutoRows(list) {
-  const has = (k, c) => list.some((a) => a.key === k && Number(a.comp) === c);
+  const has = (k, c, sg) => list.some((a) => a.key === k && Number(a.comp) === c && (a.sig || "") === (sg || ""));
   const out = [];
   for (const d of devices) {
     if (d.kind === "tuya" && !has(d.key, -1)) out.push({ say: speakWords(d.name).join(" "), key: d.key, comp: -1, act: "auto", name: d.name });
     if (d.kind !== "esp") continue;
     for (const c of comps(d.key).filter((x) => OUT_TYPES.includes(x.t)))
       if (!has(d.key, c.i)) out.push({ say: speakWords(c.name).join(" "), key: d.key, comp: c.i, act: "auto", name: c.name });
+    for (const c of comps(d.key).filter((x) => x.t === "rf433"))
+      for (const sg of c.sigs || []) if (!has(d.key, c.i, sg.n)) out.push({ say: speakWords(sg.n).join(" "), key: d.key, comp: c.i, sig: sg.n, act: "auto", name: sg.n });
   }
   return out;
 }
@@ -1058,7 +1107,7 @@ function aliasWarn(a, i, list) {
   if (!a.say.trim()) return a.name ? `«${esc(a.name)}» латиницею чи цифрами — розпізнавач таке не чує. Напиши, як кажеш (напр. «комп'ютер»), або видали рядок` : "Напиши фразу";
   if (!sw) return "Латиниця й цифри не розпізнаються — напиши українськими словами";
   if (!a.key) return "Вибери пристрій";
-  if ((a.act || "auto") === "auto" && list.some((x, j) => j !== i && (x.act || "auto") === "auto" && speakWords(x.say).join(" ") === sw && (x.key !== a.key || Number(x.comp) !== Number(a.comp))))
+  if ((a.act || "auto") === "auto" && list.some((x, j) => j !== i && (x.act || "auto") === "auto" && speakWords(x.say).join(" ") === sw && (x.key !== a.key || Number(x.comp) !== Number(a.comp) || (x.sig || "") !== (a.sig || ""))))
     return "Така сама фраза є в іншому рядку — Джарвіс не знатиме, що вмикати";
   return "";
 }
@@ -1111,7 +1160,7 @@ function voiceView() {
     voiceEdit = new Set(v.auto !== false ? d.aliases.map((a) => a._id) : []);   // ще не збережено — усе відкрито для перевірки
     voiceWakeEdit = false;
   }
-  const outSel = (a, i) => (dev(a.key) || {}).kind === "esp" ? `<label class="f" style="max-width:200px">Вихід<select onchange="voiceDraft.aliases[${i}].comp=Number(this.value)"><option value="-1">перший вихід</option>${comps(a.key).filter((c) => OUT_TYPES.includes(c.t)).map((c) => `<option value="${c.i}" ${a.comp === c.i ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>` : "";
+  const outSel = (a, i) => (dev(a.key) || {}).kind === "esp" ? `<label class="f" style="max-width:220px">Вихід<select onchange="voiceSetOut(${i},this.value)"><option value="-1">перший вихід</option>${comps(a.key).filter((c) => OUT_TYPES.includes(c.t)).map((c) => `<option value="${c.i}" ${a.comp === c.i && !a.sig ? "selected" : ""}>${esc(c.name)}</option>`).join("")}${comps(a.key).filter((c) => c.t === "rf433").flatMap((c) => (c.sigs || []).map((sg) => `<option value="${c.i}|${esc(sg.n)}" ${a.comp === c.i && a.sig === sg.n ? "selected" : ""}>📡 ${esc(sg.n)}</option>`)).join("")}</select></label>` : "";
   const branch = (admin && admin.hub && admin.hub.channel) === "main" ? "main" : "dev";
   return `<div class="page stack">
     ${camCardHtml()}
@@ -1171,7 +1220,7 @@ async function saveVoice(btn) {
   const good = d.aliases.filter((a) => speakWords(a.say).length && a.key);
   const skipped = d.aliases.length - good.length;
   if (skipped && btn && !confirm(`Рядків без фрази чи пристрою: ${skipped}. Вони не збережуться (латиницю розпізнавач не чує). Зберегти решту?`)) return;
-  const aliases = good.map(({ say, key, comp, act }) => ({ say, key, comp, act }));
+  const aliases = good.map(({ say, key, comp, act, sig }) => Object.assign({ say, key, comp, act }, sig ? { sig } : {}));
   voiceEdit = new Set();
   const r = await act(btn, () => call("voice_set", { voice: { enabled: d.enabled, aliases, auto: false, wake: d.wake.split(",").map((w) => w.trim()).filter(Boolean) } }), btn ? "Збережено" : null);
   if (r) { voice.voice = r.voice; voiceDraft = null; render(); }

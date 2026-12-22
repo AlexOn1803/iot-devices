@@ -19,6 +19,14 @@ FILLER = {"будь", "ласка", "гей", "хей", "геть", "ей", "і"
 OUT_TYPES = ("relay", "pwm", "ws2812", "tuya")
 
 
+def alias_target(a):
+    """Ціль зі «своєї назви» панелі; sig — радіосигнал 433 МГц на платі (кнопка, не стан)."""
+    t = {"key": a["key"], "comp": int(a.get("comp", -1)), "name": a.get("say")}
+    if a.get("sig"):
+        t["sig"] = a["sig"]
+    return t
+
+
 def norm(text: str) -> str:
     t = (text or "").lower().replace("ё", "е").replace("’", "").replace("'", "").replace("ʼ", "").replace("`", "")
     return re.sub(r"[^\w]+", " ", t).strip()
@@ -107,7 +115,7 @@ def fixed_alias(ws, aliases):
             val = spoken[0] if spoken else ACTS[act]
             score = (len(phrase), sum(len(w) for w in phrase))
             if best is None or score > best[0]:
-                best = (score, val, {"key": a["key"], "comp": int(a.get("comp", -1)), "name": a.get("say")})
+                best = (score, val, alias_target(a))
     return best[1:] if best else None
 
 
@@ -119,7 +127,7 @@ def candidates(devices, states, aliases, auto=True):
             continue              # назви з дією розбирає fixed_alias
         ws = [w for w in name_words(a.get("say", "")) if action_of(w) == "?"]
         if ws and a.get("key"):
-            out.append((ws, {"key": a["key"], "comp": int(a.get("comp", -1)), "name": a.get("say")}))
+            out.append((ws, alias_target(a)))
     for d in (devices or []) if auto else []:     # auto=False — лише свої назви з панелі
         if d.get("kind") not in ("esp", "tuya"):
             continue
@@ -128,6 +136,12 @@ def candidates(devices, states, aliases, auto=True):
             out.append((dn, {"key": d["key"], "comp": -1, "name": d.get("name")}))
         comps = (((states or {}).get(d["key"]) or {}).get("state") or {}).get("comps") or []
         for c in comps:
+            if c.get("t") == "rf433":       # радіосигнали: кожен — як окремий вимикач
+                for sg in c.get("sigs") or []:
+                    sn = name_words(sg.get("n", ""))
+                    if sn:
+                        out.append((sn, {"key": d["key"], "comp": int(c.get("i", -1)), "sig": sg["n"], "name": sg["n"]}))
+                continue
             if c.get("t") not in OUT_TYPES:
                 continue
             cn = name_words(c.get("name", ""))
@@ -189,7 +203,7 @@ def parse(text, devices=(), states=None, aliases=(), wake=WAKE, need_wake=False,
                     % (" ".join(toks[j] for j in used), ", ".join(names))}
         if len(ties) > 1:              # плата і її вихід з однаковою назвою — вихід
             tgt = next((t for t in ties if t["comp"] >= 0), tgt)
-        if not any(t["key"] == tgt["key"] and t["comp"] == tgt["comp"] for t in targets):
+        if not any(t["key"] == tgt["key"] and t["comp"] == tgt["comp"] and t.get("sig") == tgt.get("sig") for t in targets):
             targets.append(tgt)
         toks = [w for j, w in enumerate(toks) if j not in used]
     # «світло на кухні»: назва плати тут лише уточнює місце, а не означає «перший вихід плати»

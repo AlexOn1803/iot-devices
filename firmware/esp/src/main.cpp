@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "web.h"
+#include "rf433.h"
 
 #if !defined(ESP8266)
 #include <WiFiUdp.h>
@@ -94,7 +95,7 @@ struct Period {
   bool off = false;   // у цей період не гріти (і не охолоджувати)
 };
 
-enum CompType { C_RELAY, C_BUTTON, C_PWM, C_WS2812, C_DHT, C_DS18B20, C_AHT, C_ANALOG, C_INPUT, C_THERMO, C_BME, C_SHT21, C_TUYA, C_UNKNOWN };
+enum CompType { C_RELAY, C_BUTTON, C_PWM, C_WS2812, C_DHT, C_DS18B20, C_AHT, C_ANALOG, C_INPUT, C_THERMO, C_BME, C_SHT21, C_TUYA, C_RF, C_UNKNOWN };
 
 /** Розклад виходу на самій платі: у дні d (біт 0 — Пн … біт 6 — Нд) о t хвилин від півночі — увімкнути/вимкнути. */
 struct PlanEntry { uint8_t d; uint16_t t; bool on; };
@@ -162,6 +163,11 @@ struct Comp {
   bool tOnline = false, tKnown = false;
   char tErr[64] = "";
   uint32_t tLastQuery = 0, tNextTry = 0;
+  // радіомодуль CC1101 (433 МГц): pin — GDO0, решта — SPI
+  int sck = -1, miso = -1, mosi = -1, cs = -1;
+  int rep = 8;                 // скільки разів повторювати посилку
+  bool listen = true;          // слухати ефір: показувати, коли натиснули справжній вимикач
+  String rfErr;
 };
 
 std::vector<Comp> comps;
@@ -181,8 +187,12 @@ CompType parseType(const String& t) {
   if (t == "bme") return C_BME;
   if (t == "sht21") return C_SHT21;
   if (t == "tuya") return C_TUYA;
+  if (t == "rf433") return C_RF;
   return C_UNKNOWN;
 }
+
+int rfComp = -1;   // який компонент — радіомодуль (на плату один)
+void rfSave() { prefs.putString("rf", rf::sigsJson()); }
 
 
 void saveRelayStates() {
@@ -271,6 +281,7 @@ void freeComps() {
     if (c.type == C_PWM && c.ledcCh >= 0 && validPin(c.pin)) pwmDetach(c.pin);
   }
   comps.clear();
+  if (rfComp >= 0) { rf::end(); rfComp = -1; }
   nextLedc = 0;
   compsGen++;
 }
@@ -423,6 +434,16 @@ void buildCompsLocked(JsonArrayConst arr) {
         strlcpy(c.tErr, "ESP8266 cannot control Tuya plugs", sizeof(c.tErr));
 #endif
         break;
+      case C_RF:
+        c.sck = o["sck"] | -1; c.miso = o["miso"] | -1; c.mosi = o["mosi"] | -1; c.cs = o["cs"] | -1;
+        c.pin = o["gdo0"] | -1;
+        c.rep = constrain((int)(o["rep"] | 8), 1, 30);
+        c.listen = o["listen"] | true;
+        if (rfComp >= 0) { c.rfErr = "на плату — один радіомодуль"; break; }
+        rfComp = idx;
+        if (!rf::begin({c.sck, c.miso, c.mosi, c.cs, c.pin})) c.rfErr = rf::err;
+        rf::setListen(c.listen);
+        break;
       default:
         break;
     }
@@ -462,6 +483,7 @@ void loadConfig() {
   deviceName = prefs.getString("name", deviceName);
   tzPosix = prefs.getString("tz", "");
   applyTz();
+  rf::loadSigs(prefs.getString("rf", "[]"));
   buildComps(doc["comps"].as<JsonArrayConst>());
 }
 
@@ -793,6 +815,10 @@ String stateJson(bool diag = true) {
         if (c.tWant >= 0) o["pending"] = c.tWant == 1;
         if (c.tErr[0]) o["err"] = c.tErr;
         break;
+      case C_RF:
+        if ((int)i == rfComp) rf::state(o);
+        else { o["ok"] = false; o["err"] = c.rfErr; }
+        break;
       default:
         break;
     }
@@ -906,6 +932,17 @@ void applyCommands(JsonVariant doc) {
       if (o["speed"].is<int>()) c.speed = constrain((int)o["speed"], 1, 10);
       if (o["auto"].is<int>()) { c.autoSec = max(0, (int)o["auto"]); c.lastAuto = now; }
       if (c.type == C_PWM) applyPwm(c); else { c.saveAt = now + 2000; applyStrip(c, now); }
+    } else if (c.type == C_RF) {
+      if (i != rfComp) continue;
+      // {"send": номер|назва} · {"learn": true, "n": назва} · {"learn": false} · {"del": номер}
+      // {"ren": номер, "n": назва} · {"gen": номер зразка|"ev1527"|"qx", "n": назва}
+      bool changed = false;
+      if (!o["send"].isNull()) rf::sendSig(rf::find(o["send"].as<JsonVariantConst>()), o["rep"] | c.rep);
+      if (o["learn"].is<bool>()) { if (o["learn"]) rf::learnStart(String((const char*)(o["n"] | "")), now); else rf::learnStop(); }
+      if (o["del"].is<int>()) changed |= rf::del(o["del"].as<int>());
+      if (o["ren"].is<int>()) changed |= rf::rename(o["ren"].as<int>(), String((const char*)(o["n"] | "")));
+      if (!o["gen"].isNull()) changed |= rf::gen(o["gen"].as<JsonVariantConst>(), String((const char*)(o["n"] | "")));
+      if (changed) rfSave();
     } else if (c.type == C_TUYA) {
       if (hasOn) setTuya(c, o["on"]);
       if (toggle) toggleTuya(c);
@@ -1081,6 +1118,7 @@ String switchSignature() {
     s += c.tOnline ? '1' : '0';
     if (c.type == C_THERMO) { s += c.thermoState; s += String(c.effOn, 1); s += String(c.effOff, 1); s += c.holdKey >= 0 ? 'h' : '-'; }
     if (c.type == C_PWM || c.type == C_WS2812) { s += String(c.bri); s += String(c.r) + String(c.g) + String(c.b); s += c.fx; s += String(c.speed); s += String(c.autoSec); }
+    if (c.type == C_RF) s += String(rf::seq);
     s += c.countdownEnd ? 'c' : '-';
     s += '|';
   }
@@ -1129,7 +1167,7 @@ void mqttUse(bool local) {
   }
   mqtt.setServer(mqttHost.c_str(), mqttPort);
   mqtt.setCallback(mqttCallback);
-  mqtt.setBufferSize(2048);
+  mqtt.setBufferSize(4096);   // стан плати з радіосигналами буває довшим за 2 КБ
   mqtt.setKeepAlive(30);
   mqttLastTry = 0;
   mqttRetryMs = 5000;
@@ -1560,7 +1598,10 @@ void setup() {
 uint32_t bootPressedAt = 0;
 
 bool pinUsed(int p) {
-  for (auto& c : comps) if (c.pin == p || (c.type == C_AHT || c.type == C_BME || c.type == C_SHT21 ? c.pin2 == p : false)) return true;
+  for (auto& c : comps) {
+    if (c.pin == p || (c.type == C_AHT || c.type == C_BME || c.type == C_SHT21 ? c.pin2 == p : false)) return true;
+    if (c.type == C_RF && (c.sck == p || c.miso == p || c.mosi == p || c.cs == p)) return true;
+  }
   return false;
 }
 
@@ -1671,6 +1712,7 @@ void loop() {
   readSensors(now);
   handleThermostats(now);
   handlePlans();
+  if (rfComp >= 0 && rf::service(now)) rfSave();
   mqttLoop(now);
   ledLoop(now);
 

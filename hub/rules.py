@@ -250,6 +250,8 @@ class RuleEngine:
             try:
                 if t in ("ON", "OFF", "TOGGLE"):
                     await self.hub.switch(a.get("d", ""), {"ON": True, "OFF": False}.get(t), a.get("c", -1))
+                elif t == "RF":
+                    await self.hub.rf_send(a.get("d", ""), a.get("c", -1), a.get("s", ""))
                 elif t == "ARM":
                     self.set_armed(a.get("r", ""), True)
                 elif t == "DISARM":

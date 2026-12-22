@@ -200,7 +200,10 @@ class HubLink:
                 errs.append("%s: не на зв'язку" % tgt["name"])      # хаб прийняв би команду, але вона нікуди не дійде
                 continue
             try:
-                a = await self.send({"t": "switch", "key": tgt["key"], "on": res["on"], "comp": tgt.get("comp", -1)})
+                cmd = {"t": "switch", "key": tgt["key"], "on": res["on"], "comp": tgt.get("comp", -1)}
+                if tgt.get("sig"):
+                    cmd["sig"] = tgt["sig"]          # радіосигнал: натиснути «кнопку» (стану в нього немає)
+                a = await self.send(cmd)
                 if a.get("ok"):
                     done.append(tgt["name"])
                 else:

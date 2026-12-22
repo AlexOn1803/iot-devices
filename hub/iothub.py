@@ -839,8 +839,26 @@ class Hub:
         v = (c or {}).get("on")
         return v if isinstance(v, bool) else None
 
-    async def switch(self, key, on, comp=-1):
-        """on=True/False, None — перемкнути. Для плати — компонент comp (-1 — перший вихід)."""
+    async def rf_send(self, key, comp, sig):
+        """Надіслати радіосигнал 433 МГц, збережений на платі (компонент rf433, comp -1 — перший такий)."""
+        if key not in self.esp:
+            raise KeyError("хаб не керує пристроєм " + self.name_of(key))
+        comps = ((self.states.get(key) or {}).get("state") or {}).get("comps") or []
+        rc = next((c for c in comps if c.get("t") == "rf433" and (comp is None or comp < 0 or c.get("i") == comp)), None)
+        if rc is None:
+            raise IOError("на платі немає радіомодуля")
+        if rc.get("ok") is False:
+            raise IOError("радіомодуль не відповідає: " + str(rc.get("err") or "перевір підключення"))
+        if not any(s.get("n") == sig for s in rc.get("sigs") or []):
+            raise IOError("на платі немає сигналу «%s»" % sig)
+        await self.esp[key].command({"i": rc["i"], "send": sig})
+
+    async def switch(self, key, on, comp=-1, sig=None):
+        """on=True/False, None — перемкнути. Для плати — компонент comp (-1 — перший вихід).
+        sig — радіосигнал на платі: його просто надсилаємо (вимикач 433 МГц сам перемикає реле)."""
+        if sig:
+            await self.rf_send(key, comp, sig)
+            return
         if key in self.tuya:
             d = self.device(key) or {}
             dp = str((d.get("dps") or {}).get("switch", 1))
@@ -939,7 +957,7 @@ class Hub:
             self.broadcast(self.hello())
         elif t == "switch":
             try:
-                await self.switch(msg.get("key", ""), msg.get("on"), msg.get("comp", -1))
+                await self.switch(msg.get("key", ""), msg.get("on"), msg.get("comp", -1), msg.get("sig"))
                 await reply({"t": "ack", "id": msg.get("id"), "ok": True})
             except Exception as e:
                 await reply({"t": "ack", "id": msg.get("id"), "ok": False, "error": str(e)})
